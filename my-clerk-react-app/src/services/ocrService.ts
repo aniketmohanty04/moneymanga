@@ -1,5 +1,5 @@
 import type { OcrExtractionResult, OcrParseInput } from '../domain/ocrParser';
-import { configuredApiBaseUrl, normalizeApiBaseUrl } from './apiClient.ts';
+import { configuredApiBaseUrl, normalizeApiBaseUrl, type AuthTokenGetter } from './apiClient.ts';
 
 export interface OcrProgressUpdate {
   progressPct: number;
@@ -10,7 +10,7 @@ export interface RunOcrOptions {
   file: File;
   slipHint?: OcrParseInput['slipHint'];
   todayIso: string;
-  getAuthToken?: () => Promise<string | null>;
+  getAuthToken?: AuthTokenGetter;
   signal?: AbortSignal;
   onProgress?: (update: OcrProgressUpdate) => void;
   fetchImpl?: typeof fetch;
@@ -127,6 +127,68 @@ async function fetchWithTimeout(
   }
 }
 
+async function resolveAuthHeaders(
+  getAuthToken: AuthTokenGetter | undefined,
+  forceRefresh: boolean
+): Promise<Record<string, string>> {
+  if (!getAuthToken) {
+    return {};
+  }
+  const token = await getAuthToken(forceRefresh ? { skipCache: true } : undefined);
+  if (!token || !token.trim()) {
+    throw new Error(
+      'Your Clerk session expired or could not be refreshed. Please sign in again to scan receipts.'
+    );
+  }
+  return { Authorization: `Bearer ${token.trim()}` };
+}
+
+async function fetchWithFreshAuth(
+  fetchImpl: typeof fetch,
+  url: string,
+  buildInit: () => RequestInit,
+  getAuthToken: AuthTokenGetter | undefined,
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  const headers = await resolveAuthHeaders(getAuthToken, false);
+  const firstInit = buildInit();
+  const res = await fetchWithTimeout(
+    fetchImpl,
+    url,
+    {
+      ...firstInit,
+      headers: {
+        ...(firstInit.headers as Record<string, string> | undefined),
+        ...headers,
+      },
+    },
+    timeoutMs,
+    externalSignal
+  );
+
+  // If the 60s Clerk JWT expired in transit or near boundary, force-refresh once and retry once.
+  if (res.status === 401 && getAuthToken) {
+    const freshHeaders = await resolveAuthHeaders(getAuthToken, true);
+    const retryInit = buildInit();
+    return fetchWithTimeout(
+      fetchImpl,
+      url,
+      {
+        ...retryInit,
+        headers: {
+          ...(retryInit.headers as Record<string, string> | undefined),
+          ...freshHeaders,
+        },
+      },
+      timeoutMs,
+      externalSignal
+    );
+  }
+
+  return res;
+}
+
 async function readApiError(res: Response, fallback: string): Promise<string> {
   try {
     const body = (await res.json()) as { detail?: string; error?: { message?: string } };
@@ -165,11 +227,6 @@ export async function runReceiptOcr({
     );
   }
 
-  const token = getAuthToken ? await getAuthToken() : null;
-  const authHeaders: Record<string, string> = token
-    ? { Authorization: `Bearer ${token}` }
-    : {};
-
   onProgress?.({ progressPct: 12, stage: 'Uploading slip to Python OCR service…' });
 
   const buildFormData = () => {
@@ -187,19 +244,22 @@ export async function runReceiptOcr({
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      uploadRes = await fetchWithTimeout(
+      uploadRes = await fetchWithFreshAuth(
         fetchImpl,
         uploadUrl,
-        {
+        () => ({
           method: 'POST',
-          headers: authHeaders,
           body: buildFormData(),
-        },
+        }),
+        getAuthToken,
         requestTimeoutMs,
         signal
       );
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') throw error;
+      if (error instanceof Error && error.message.includes('Clerk session expired')) {
+        throw error;
+      }
       const timedOut = error instanceof Error && error.message === '__OCR_TIMEOUT__';
       throw new Error(formatReachabilityError(normalizedBase, timedOut));
     }
@@ -220,7 +280,7 @@ export async function runReceiptOcr({
   if (!uploadRes.ok) {
     if (uploadRes.status === 401 || uploadRes.status === 403) {
       const detail = await readApiError(uploadRes, 'Authentication was rejected by the OCR service.');
-      throw new Error(detail);
+      throw new Error(`${detail} Please sign in again and retry.`);
     }
     const detail = await readApiError(uploadRes, `Python OCR upload failed (HTTP ${uploadRes.status}).`);
     throw new Error(detail);
@@ -235,18 +295,21 @@ export async function runReceiptOcr({
 
     let pollRes: Response;
     try {
-      pollRes = await fetchWithTimeout(
+      pollRes = await fetchWithFreshAuth(
         fetchImpl,
         `${normalizedBase}/api/jobs/${encodeURIComponent(uploaded.jobId)}`,
-        {
+        () => ({
           method: 'GET',
-          headers: authHeaders,
-        },
+        }),
+        getAuthToken,
         requestTimeoutMs,
         signal
       );
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') throw error;
+      if (error instanceof Error && error.message.includes('Clerk session expired')) {
+        throw error;
+      }
       const timedOut = error instanceof Error && error.message === '__OCR_TIMEOUT__';
       throw new Error(
         timedOut
@@ -256,6 +319,10 @@ export async function runReceiptOcr({
     }
 
     if (!pollRes.ok) {
+      if (pollRes.status === 401 || pollRes.status === 403) {
+        const detail = await readApiError(pollRes, 'Authentication was rejected while polling OCR job.');
+        throw new Error(`${detail} Please sign in again and retry.`);
+      }
       const detail = await readApiError(pollRes, `OCR job status failed (HTTP ${pollRes.status}).`);
       throw new Error(detail);
     }

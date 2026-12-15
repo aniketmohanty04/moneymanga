@@ -2,37 +2,55 @@
  * Modular HTTP client prepared for future backend connectivity.
  * Currently unused in 'demo' mode; activates when VITE_API_BASE_URL is configured.
  */
+export type AuthTokenGetter = (options?: { skipCache?: boolean }) => Promise<string | null>;
+
 export interface ApiClientConfig {
   baseUrl: string;
-  getAuthToken?: () => Promise<string | null>;
+  getAuthToken?: AuthTokenGetter;
 }
 
 export class ApiClient {
   private readonly baseUrl: string;
-  private readonly getAuthToken?: () => Promise<string | null>;
+  private readonly getAuthToken?: AuthTokenGetter;
 
   constructor(config: ApiClientConfig) {
-    this.baseUrl = config.baseUrl.replace(/\/$/, '');
+    this.baseUrl = normalizeApiBaseUrl(config.baseUrl);
     this.getAuthToken = config.getAuthToken;
+  }
+
+  private async buildHeaders(initHeaders: HeadersInit | undefined, body: BodyInit | null | undefined, forceRefresh: boolean): Promise<Headers> {
+    const token = this.getAuthToken
+      ? await this.getAuthToken(forceRefresh ? { skipCache: true } : undefined)
+      : null;
+    const headers = new Headers(initHeaders);
+    if (!(body instanceof FormData)) {
+      headers.set('Content-Type', 'application/json');
+    }
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    return headers;
   }
 
   async request<TResponse>(
     path: string,
     init: RequestInit = {}
   ): Promise<TResponse> {
-    const token = this.getAuthToken ? await this.getAuthToken() : null;
-    const headers = new Headers(init.headers);
-    if (!(init.body instanceof FormData)) {
-      headers.set('Content-Type', 'application/json');
-    }
-    if (token) {
-      headers.set('Authorization', `Bearer ${token}`);
-    }
-
-    const res = await fetch(`${this.baseUrl}${path}`, {
+    let headers = await this.buildHeaders(init.headers, init.body, false);
+    let res = await fetch(`${this.baseUrl}${path}`, {
       ...init,
       headers,
     });
+
+    if (res.status === 401 && this.getAuthToken && !(init.body instanceof ReadableStream)) {
+      headers = await this.buildHeaders(init.headers, init.body, true);
+      if (headers.has('Authorization')) {
+        res = await fetch(`${this.baseUrl}${path}`, {
+          ...init,
+          headers,
+        });
+      }
+    }
 
     if (!res.ok) {
       const errorText = await res.text().catch(() => res.statusText);

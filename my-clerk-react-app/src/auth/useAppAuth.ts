@@ -1,5 +1,9 @@
 import { createContext, useContext } from 'react';
 
+export interface AuthTokenOptions {
+  skipCache?: boolean;
+}
+
 export interface AppAuthState {
   isClerkConfigured: boolean;
   isClerkLoaded: boolean;
@@ -9,7 +13,7 @@ export interface AppAuthState {
   displayName: string;
   email: string;
   modeLabel: string;
-  getToken: () => Promise<string | null>;
+  getToken: (options?: AuthTokenOptions) => Promise<string | null>;
   signOut: () => Promise<void>;
 }
 

@@ -265,3 +265,123 @@ test('retries once when remote Render backend returns transient 503 during cold 
   assert.equal(result.extraction.merchant, 'Campus Cafe');
 });
 
+test('fetches fresh Clerk token per request and retries once with skipCache on 401 expiry during polling', async () => {
+  const tokenCalls = [];
+  const seenAuthHeaders = [];
+  let requestTokenCalls = 0;
+
+  const getAuthToken = async (opts) => {
+    tokenCalls.push(Boolean(opts?.skipCache));
+    if (opts?.skipCache) {
+      return 'jwt-refreshed-2';
+    }
+    requestTokenCalls += 1;
+    return requestTokenCalls === 1 ? 'jwt-initial-1' : 'jwt-cached-expired';
+  };
+
+  const mockFetch = async (url, init) => {
+    seenAuthHeaders.push({ url: String(url), auth: init?.headers?.Authorization });
+    if (String(url).endsWith('/api/transactions/upload')) {
+      return new Response(
+        JSON.stringify({ jobId: 'job_auth_refresh', status: 'processing', uploadedAt: '2026-12-15T10:00:00Z' }),
+        { status: 202, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    if (init?.headers?.Authorization !== 'Bearer jwt-refreshed-2') {
+      return new Response(
+        JSON.stringify({ detail: 'Invalid Clerk session token: Signature has expired' }),
+        { status: 401, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    return new Response(
+      JSON.stringify({
+        jobId: 'job_auth_refresh',
+        status: 'awaiting_confirmation',
+        progressPct: 100,
+        stage: 'Extraction ready for verification',
+        engine: 'opencv+rapidocr',
+        extracted: {
+          merchant: 'Mess Hall',
+          amount: 120,
+          date: '2026-12-15',
+          category: 'Food',
+          expenseNature: 'variable',
+          paymentMethod: 'UPI - GPay',
+          upiRef: '',
+          items: [],
+          confidence: 94,
+          rawText: 'Paid to Mess Hall Rs. 120',
+          warnings: [],
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const file = new File(['png'], 'mess.png', { type: 'image/png' });
+  const result = await runReceiptOcr({
+    file,
+    todayIso: '2026-12-15',
+    getAuthToken,
+    fetchImpl: mockFetch,
+    baseUrl: 'https://moneymanga-ocr.onrender.com',
+    pollIntervalMs: 1,
+  });
+
+  assert.equal(result.extraction.merchant, 'Mess Hall');
+  assert.deepEqual(tokenCalls, [false, false, true]);
+  assert.equal(seenAuthHeaders[0].auth, 'Bearer jwt-initial-1');
+  assert.equal(seenAuthHeaders[1].auth, 'Bearer jwt-cached-expired');
+  assert.equal(seenAuthHeaders[2].auth, 'Bearer jwt-refreshed-2');
+});
+
+test('stops after one forced token refresh on persistent 401 without infinite retry loop', async () => {
+  let fetchCount = 0;
+  const mockFetch = async () => {
+    fetchCount += 1;
+    return new Response(
+      JSON.stringify({ detail: 'Invalid Clerk session token: Signature has expired' }),
+      { status: 401, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const file = new File(['png'], 'mess.png', { type: 'image/png' });
+  await assert.rejects(
+    runReceiptOcr({
+      file,
+      todayIso: '2026-12-15',
+      getAuthToken: async () => 'stale-jwt',
+      fetchImpl: mockFetch,
+      baseUrl: 'https://moneymanga-ocr.onrender.com',
+      pollIntervalMs: 1,
+    }),
+    /Signature has expired/
+  );
+
+  assert.equal(fetchCount, 2);
+});
+
+test('aborts signed-in OCR immediately if Clerk session returns null token', async () => {
+  let fetched = false;
+  const file = new File(['png'], 'mess.png', { type: 'image/png' });
+  await assert.rejects(
+    runReceiptOcr({
+      file,
+      todayIso: '2026-12-15',
+      getAuthToken: async () => null,
+      fetchImpl: async () => {
+        fetched = true;
+        return new Response('{}', { status: 200 });
+      },
+      baseUrl: 'https://moneymanga-ocr.onrender.com',
+      pollIntervalMs: 1,
+    }),
+    /Clerk session expired/
+  );
+
+  assert.equal(fetched, false);
+});
+
+

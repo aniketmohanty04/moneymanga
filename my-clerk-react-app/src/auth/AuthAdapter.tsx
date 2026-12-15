@@ -1,9 +1,11 @@
 import React, { useCallback } from 'react';
 import { ClerkProvider, useAuth, useClerk, useUser } from '@clerk/react';
-import { AuthBridgeContext, type AppAuthState } from './useAppAuth';
+import { AuthBridgeContext, type AppAuthState, type AuthTokenOptions } from './useAppAuth';
 
 const clerkPublishableKey =
-  (import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined)?.trim() || '';
+  (import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined)
+    ?.trim()
+    .replace(/^['"]|['"]$/g, '') || '';
 
 const isClerkKeyPresent =
   clerkPublishableKey.startsWith('pk_') && clerkPublishableKey.length > 10;
@@ -17,14 +19,17 @@ function ClerkAuthBridge({ children }: { children: React.ReactNode }) {
     await clerk.signOut({ redirectUrl: '/' });
   }, [clerk]);
 
-  const handleGetToken = useCallback(async () => {
-    if (!isSignedIn) return null;
-    try {
-      return await getToken();
-    } catch {
-      return null;
-    }
-  }, [getToken, isSignedIn]);
+  const handleGetToken = useCallback(
+    async (options?: AuthTokenOptions) => {
+      if (!isSignedIn) return null;
+      try {
+        return await getToken(options?.skipCache ? { skipCache: true } : undefined);
+      } catch {
+        return null;
+      }
+    },
+    [getToken, isSignedIn]
+  );
 
   const value: AppAuthState =
     isSignedIn && user
