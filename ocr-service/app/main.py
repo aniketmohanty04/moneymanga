@@ -148,6 +148,14 @@ def create_app() -> FastAPI:
         allow_headers=["Authorization", "Content-Type"],
     )
 
+    @app.get("/")
+    def root() -> dict[str, str]:
+        return {
+            "message": "MoneyManga OCR API is running",
+            "docs": "/docs",
+            "health": "/health",
+        }
+
     @app.get("/health")
     def health() -> dict[str, Any]:
         return {

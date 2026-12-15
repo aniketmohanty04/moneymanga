@@ -59,6 +59,13 @@ def test_parser_extracts_phonepe_and_grocery_receipt():
 
 def test_health_and_validation_rejects_bad_file_and_forged_jwt():
     client = TestClient(app)
+    root_res = client.get("/")
+    assert root_res.status_code == 200
+    assert root_res.json() == {
+        "message": "MoneyManga OCR API is running",
+        "docs": "/docs",
+        "health": "/health",
+    }
     assert client.get("/health").status_code == 200
 
     bad = client.post(
