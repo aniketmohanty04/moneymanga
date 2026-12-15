@@ -1,0 +1,1 @@
+"""MoneyManga Python OCR Microservice."""

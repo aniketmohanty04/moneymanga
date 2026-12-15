@@ -1,0 +1,133 @@
+@import "tailwindcss";
+
+:root {
+  --bg-sidebar: #f1ece3;
+  --bg-canvas: #f7f4ee;
+  --bg-surface: #fdfbf7;
+  --bg-raised: #efe9df;
+  --bg-subtle: #e5ddd0;
+  --border-hairline: rgba(31, 27, 22, 0.09);
+  --border-strong: rgba(31, 27, 22, 0.19);
+
+  --text-primary: #1f1b16;
+  --text-secondary: #5e554a;
+  --text-muted: #766d61;
+
+  --accent: #254e8e;
+  --accent-hover: #1b3b6e;
+  --accent-soft: rgba(37, 78, 142, 0.09);
+  --accent-text: #ffffff;
+
+  --btn-primary-bg: #1f1b16;
+  --btn-primary-hover: #332d25;
+  --btn-primary-text: #fdfbf7;
+
+  --positive: #167a3a;
+  --positive-soft: rgba(22, 122, 58, 0.1);
+  --warning: #a84c08;
+  --warning-soft: rgba(168, 76, 8, 0.11);
+  --negative: #c22728;
+  --negative-soft: rgba(194, 39, 40, 0.1);
+
+  --shadow-card: 0 1px 2px rgba(31, 27, 22, 0.04);
+  --shadow-float: 0 8px 24px rgba(31, 27, 22, 0.08);
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-theme='dark'] {
+  --bg-sidebar: #12110f;
+  --bg-canvas: #161513;
+  --bg-surface: #1c1a18;
+  --bg-raised: #262421;
+  --bg-subtle: #302d28;
+  --border-hairline: rgba(239, 233, 222, 0.09);
+  --border-strong: rgba(239, 233, 222, 0.18);
+
+  --text-primary: #efe9de;
+  --text-secondary: #aaa398;
+  --text-muted: #8a847a;
+
+  --accent: #6c9ae2;
+  --accent-hover: #84adeb;
+  --accent-soft: rgba(108, 154, 226, 0.14);
+  --accent-text: #0f141e;
+
+  --btn-primary-bg: #efe9de;
+  --btn-primary-hover: #dcd4c6;
+  --btn-primary-text: #12110f;
+
+  --positive: #4cc38a;
+  --positive-soft: rgba(76, 195, 138, 0.13);
+  --warning: #e5a93b;
+  --warning-soft: rgba(229, 169, 59, 0.13);
+  --negative: #e5484d;
+  --negative-soft: rgba(229, 72, 77, 0.13);
+
+  --shadow-card: none;
+  --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: 'IBM Plex Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  font-size: 14px;
+  line-height: 1.48;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.font-editorial {
+  font-family: 'Newsreader', Georgia, 'Times New Roman', serif;
+  font-optical-sizing: auto;
+}
+
+.font-mono-tabular {
+  font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 4px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.receipt-edge-top {
+  height: 8px;
+  background-image: radial-gradient(circle at 8px 0, var(--bg-surface) 4px, transparent 4.5px);
+  background-size: 16px 8px;
+  background-repeat: repeat-x;
+}
+
+.receipt-edge-bottom {
+  height: 8px;
+  background-image: radial-gradient(circle at 8px 8px, var(--bg-surface) 4px, transparent 4.5px);
+  background-size: 16px 8px;
+  background-repeat: repeat-x;
+}
