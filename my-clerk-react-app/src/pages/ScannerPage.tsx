@@ -103,6 +103,11 @@ export function ScannerPage() {
   const [attachBatchProof, setAttachBatchProof] = useState(false);
   const saveInFlight = useRef(false);
   const scanAbortRef = useRef<AbortController | null>(null);
+  const latestAuthRef = useRef(auth);
+
+  useEffect(() => {
+    latestAuthRef.current = auth;
+  }, [auth]);
 
   const todayIso = getLocalIsoDate();
 
@@ -178,7 +183,9 @@ export function ScannerPage() {
         file,
         slipHint: slipKind,
         todayIso,
-        getAuthToken: auth.isSignedIn ? auth.getToken : undefined,
+        getAuthToken: auth.isSignedIn
+          ? (options) => latestAuthRef.current.getToken(options)
+          : undefined,
         signal: controller.signal,
         onProgress: ({ progressPct, stage }) => {
           setOcrProgress(progressPct);

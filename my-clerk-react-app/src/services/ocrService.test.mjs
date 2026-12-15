@@ -384,4 +384,66 @@ test('aborts signed-in OCR immediately if Clerk session returns null token', asy
   assert.equal(fetched, false);
 });
 
+test('proactively refreshes nearly-expired Clerk JWT via skipCache before sending request', async () => {
+  const b64url = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const nowSec = Math.floor(Date.now() / 1000);
+  const nearExpiryJwt = `${b64url({ alg: 'RS256' })}.${b64url({ exp: nowSec + 3 })}.sig`;
+  const freshJwt = `${b64url({ alg: 'RS256' })}.${b64url({ exp: nowSec + 60 })}.sig`;
+
+  const seenAuth = [];
+  const skipCacheFlags = [];
+  const getAuthToken = async (opts) => {
+    skipCacheFlags.push(Boolean(opts?.skipCache));
+    return opts?.skipCache ? freshJwt : nearExpiryJwt;
+  };
+
+  const mockFetch = async (url, init) => {
+    seenAuth.push(init?.headers?.Authorization);
+    if (String(url).endsWith('/api/transactions/upload')) {
+      return new Response(
+        JSON.stringify({ jobId: 'job_proactive', status: 'processing', uploadedAt: '2026-12-15T10:00:00Z' }),
+        { status: 202, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        jobId: 'job_proactive',
+        status: 'awaiting_confirmation',
+        progressPct: 100,
+        stage: 'Extraction ready for verification',
+        engine: 'opencv+rapidocr',
+        extracted: {
+          merchant: 'Campus Mart',
+          amount: 55,
+          date: '2026-12-15',
+          category: 'Shopping',
+          expenseNature: 'variable',
+          paymentMethod: 'UPI - PhonePe',
+          upiRef: '',
+          items: [],
+          confidence: 95,
+          rawText: 'Paid to Campus Mart Rs. 55',
+          warnings: [],
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const file = new File(['png'], 'mart.png', { type: 'image/png' });
+  const result = await runReceiptOcr({
+    file,
+    todayIso: '2026-12-15',
+    getAuthToken,
+    fetchImpl: mockFetch,
+    baseUrl: 'https://moneymanga-ocr.onrender.com',
+    pollIntervalMs: 1,
+  });
+
+  assert.equal(result.extraction.merchant, 'Campus Mart');
+  assert.deepEqual(seenAuth, [`Bearer ${freshJwt}`, `Bearer ${freshJwt}`]);
+  assert.deepEqual(skipCacheFlags, [false, true, false, true]);
+});
+
+
 

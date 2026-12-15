@@ -127,6 +127,22 @@ async function fetchWithTimeout(
   }
 }
 
+function isJwtExpiringSoon(token: string, bufferSeconds = 10): boolean {
+  const parts = token.split('.');
+  if (parts.length !== 3) return false;
+  try {
+    const base64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((-base64.length % 4 + 4) % 4);
+    const decoded = atob(padded);
+    const payload = JSON.parse(decoded) as { exp?: unknown };
+    if (typeof payload.exp !== 'number') return false;
+    const nowSec = Math.floor(Date.now() / 1000);
+    return payload.exp - nowSec <= bufferSeconds;
+  } catch {
+    return false;
+  }
+}
+
 async function resolveAuthHeaders(
   getAuthToken: AuthTokenGetter | undefined,
   forceRefresh: boolean
@@ -134,7 +150,13 @@ async function resolveAuthHeaders(
   if (!getAuthToken) {
     return {};
   }
-  const token = await getAuthToken(forceRefresh ? { skipCache: true } : undefined);
+  let token = await getAuthToken(forceRefresh ? { skipCache: true } : undefined);
+  if (!forceRefresh && token && isJwtExpiringSoon(token, 10)) {
+    const refreshed = await getAuthToken({ skipCache: true });
+    if (refreshed && refreshed.trim()) {
+      token = refreshed;
+    }
+  }
   if (!token || !token.trim()) {
     throw new Error(
       'Your Clerk session expired or could not be refreshed. Please sign in again to scan receipts.'

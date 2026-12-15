@@ -41,11 +41,19 @@ def _issuer_from_publishable_key(pk: str) -> Optional[str]:
     return f"https://{decoded}"
 
 
+def _clean_env_value(raw: Optional[str]) -> str:
+    if not raw:
+        return ""
+    return raw.strip().strip('"').strip("'")
+
+
 def _resolve_clerk_issuer() -> Optional[str]:
-    explicit = os.getenv("CLERK_ISSUER", "").strip()
+    explicit = _clean_env_value(os.getenv("CLERK_ISSUER")).rstrip("/")
     if explicit:
-        return explicit.rstrip("/")
-    pk = os.getenv("CLERK_PUBLISHABLE_KEY", "").strip() or os.getenv("VITE_CLERK_PUBLISHABLE_KEY", "").strip()
+        return explicit
+    pk = _clean_env_value(os.getenv("CLERK_PUBLISHABLE_KEY")) or _clean_env_value(
+        os.getenv("VITE_CLERK_PUBLISHABLE_KEY")
+    )
     if pk:
         return _issuer_from_publishable_key(pk)
 
@@ -77,7 +85,7 @@ class RequestActor:
 class ClerkTokenVerifier:
     def __init__(self) -> None:
         self._issuer = _resolve_clerk_issuer()
-        jwks_url = os.getenv("CLERK_JWKS_URL", "").strip()
+        jwks_url = _clean_env_value(os.getenv("CLERK_JWKS_URL"))
         if not jwks_url and self._issuer:
             jwks_url = f"{self._issuer}/.well-known/jwks.json"
         self._jwks_url = jwks_url

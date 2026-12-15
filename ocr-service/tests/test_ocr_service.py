@@ -235,3 +235,41 @@ def test_cors_normalizes_trailing_slashes_and_quotes(monkeypatch):
     assert preflight.headers.get("access-control-allow-origin") == "https://moneymanga.vercel.app"
 
 
+def test_clerk_issuer_normalization_and_expired_jwt_rejection(monkeypatch):
+    import datetime as dt
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from fastapi import HTTPException
+    from app.auth import ClerkTokenVerifier
+
+    monkeypatch.setenv("CLERK_ISSUER", '"https://clerk.moneymanga.app/"')
+    monkeypatch.setenv("CLERK_JWKS_URL", ' "https://clerk.moneymanga.app/.well-known/jwks.json" ')
+    verifier = ClerkTokenVerifier()
+    assert verifier._issuer == "https://clerk.moneymanga.app"
+    assert verifier._jwks_url == "https://clerk.moneymanga.app/.well-known/jwks.json"
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = private_key.public_key()
+    expired_token = pyjwt.encode(
+        {
+            "sub": "user_prod_1",
+            "iss": "https://clerk.moneymanga.app",
+            "exp": dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=60),
+        },
+        private_key,
+        algorithm="RS256",
+    )
+
+    class _StubSigningKey:
+        key = public_key
+
+    monkeypatch.setattr(verifier._jwk_client, "get_signing_key_from_jwt", lambda _t: _StubSigningKey())
+    try:
+        verifier.verify_bearer(expired_token)
+        raise AssertionError("Expected expired RS256 token to be rejected")
+    except HTTPException as exc:
+        assert exc.status_code == 401
+        assert "Signature has expired" in str(exc.detail)
+
+
+
