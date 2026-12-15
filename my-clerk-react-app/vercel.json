@@ -1,0 +1,17 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/__clerk",
+      "destination": "/api/clerk-proxy?__clerk_path="
+    },
+    {
+      "source": "/__clerk/(.*)",
+      "destination": "/api/clerk-proxy?__clerk_path=$1"
+    },
+    {
+      "source": "/((?!api/|__clerk/|__clerk$).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

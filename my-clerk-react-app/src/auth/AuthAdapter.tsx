@@ -7,6 +7,12 @@ const clerkPublishableKey =
     ?.trim()
     .replace(/^['"]|['"]$/g, '') || '';
 
+const clerkProxyUrl =
+  (import.meta.env.VITE_CLERK_PROXY_URL as string | undefined)
+    ?.trim()
+    .replace(/^['"]|['"]$/g, '')
+    .replace(/\/+$/, '') || '';
+
 const isClerkKeyPresent =
   clerkPublishableKey.startsWith('pk_') && clerkPublishableKey.length > 10;
 
@@ -71,7 +77,11 @@ export function AppAuthProvider({ children }: { children: React.ReactNode }) {
   }
 
   return (
-    <ClerkProvider publishableKey={clerkPublishableKey} afterSignOutUrl="/">
+    <ClerkProvider
+      publishableKey={clerkPublishableKey}
+      proxyUrl={clerkProxyUrl || undefined}
+      afterSignOutUrl="/"
+    >
       <ClerkAuthBridge>{children}</ClerkAuthBridge>
     </ClerkProvider>
   );
