@@ -131,6 +131,15 @@ def _process_job(
                 job.error = str(exc)
 
 
+def _parse_cors_origins(raw: str) -> list[str]:
+    origins: list[str] = []
+    for entry in raw.split(","):
+        cleaned = entry.strip().strip('"').strip("'").rstrip("/")
+        if cleaned and cleaned not in origins:
+            origins.append(cleaned)
+    return origins
+
+
 def create_app() -> FastAPI:
     app = FastAPI(title="MoneyManga Python OCR Service", version="1.0.0")
 
@@ -138,11 +147,15 @@ def create_app() -> FastAPI:
         "CORS_ORIGINS",
         "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
     )
-    allow_origins = [origin.strip() for origin in cors_raw.split(",") if origin.strip()]
+    allow_origins = _parse_cors_origins(cors_raw)
+    allow_origin_regex = (
+        os.getenv("CORS_ORIGIN_REGEX", "").strip().strip('"').strip("'") or None
+    )
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allow_origins,
+        allow_origin_regex=allow_origin_regex,
         allow_credentials=True,
         allow_methods=["GET", "POST", "OPTIONS"],
         allow_headers=["Authorization", "Content-Type"],

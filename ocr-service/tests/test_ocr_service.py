@@ -217,3 +217,21 @@ def test_parser_and_endpoint_extract_all_phonepe_history_transactions():
     assert txs[2]["category"] == "Food"
     assert txs[3]["type"] == "income"
 
+
+def test_cors_normalizes_trailing_slashes_and_quotes(monkeypatch):
+    from app.main import create_app
+
+    monkeypatch.setenv("CORS_ORIGINS", '"https://moneymanga.vercel.app/", http://localhost:5173/ ')
+    test_client = TestClient(create_app())
+    preflight = test_client.options(
+        "/api/transactions/upload",
+        headers={
+            "Origin": "https://moneymanga.vercel.app",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "authorization",
+        },
+    )
+    assert preflight.status_code == 200
+    assert preflight.headers.get("access-control-allow-origin") == "https://moneymanga.vercel.app"
+
+

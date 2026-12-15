@@ -1,5 +1,5 @@
 import type { OcrExtractionResult, OcrParseInput } from '../domain/ocrParser';
-import { configuredApiBaseUrl } from './apiClient.ts';
+import { configuredApiBaseUrl, normalizeApiBaseUrl } from './apiClient.ts';
 
 export interface OcrProgressUpdate {
   progressPct: number;
@@ -16,6 +16,7 @@ export interface RunOcrOptions {
   fetchImpl?: typeof fetch;
   baseUrl?: string;
   pollIntervalMs?: number;
+  requestTimeoutMs?: number;
 }
 
 export interface RunOcrOutcome {
@@ -65,6 +66,67 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+function isLocalTarget(baseUrl: string): boolean {
+  if (!baseUrl) return true;
+  return /^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(baseUrl);
+}
+
+function formatReachabilityError(targetBase: string, timedOut: boolean): string {
+  const remote = !isLocalTarget(targetBase);
+  if (timedOut) {
+    return remote
+      ? `Timed out waiting for the Python OCR service at ${targetBase}. Render Free Tier cold starts can take up to 60 seconds — please try again.`
+      : 'Timed out waiting for the local Python OCR service.';
+  }
+  if (remote) {
+    const originHint =
+      typeof window !== 'undefined' && window.location?.origin
+        ? window.location.origin
+        : 'your frontend domain';
+    return `Could not reach the Python OCR service at ${targetBase}. Confirm the service is awake (/health) and CORS_ORIGINS includes ${originHint} (without a trailing slash).`;
+  }
+  return 'Could not reach the Python OCR service. Start ocr-service (uvicorn on port 8000) or enter details manually.';
+}
+
+async function fetchWithTimeout(
+  fetchImpl: typeof fetch,
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  if (externalSignal?.aborted) {
+    throw new DOMException('OCR scan cancelled', 'AbortError');
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort();
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    return await fetchImpl(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (error) {
+    if (externalSignal?.aborted) {
+      throw new DOMException('OCR scan cancelled', 'AbortError');
+    }
+    if (timedOut || (error instanceof DOMException && error.name === 'AbortError')) {
+      throw new Error('__OCR_TIMEOUT__');
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
+  }
+}
+
 async function readApiError(res: Response, fallback: string): Promise<string> {
   try {
     const body = (await res.json()) as { detail?: string; error?: { message?: string } };
@@ -86,7 +148,8 @@ export async function runReceiptOcr({
   onProgress,
   fetchImpl = fetch,
   baseUrl = configuredApiBaseUrl,
-  pollIntervalMs = 250,
+  pollIntervalMs = 400,
+  requestTimeoutMs = 65_000,
 }: RunOcrOptions): Promise<RunOcrOutcome> {
   if (!ALLOWED_OCR_TYPES.has(file.type)) {
     throw new Error('Choose a JPG, PNG, WebP, or PDF file for Python OCR.');
@@ -95,7 +158,13 @@ export async function runReceiptOcr({
     throw new Error('OCR upload must be between 1 byte and 10 MB.');
   }
 
-  const normalizedBase = baseUrl.replace(/\/$/, '');
+  const normalizedBase = normalizeApiBaseUrl(baseUrl);
+  if (!normalizedBase && import.meta.env?.PROD) {
+    throw new Error(
+      'Python OCR backend URL (VITE_API_BASE_URL) is not configured in this production build.'
+    );
+  }
+
   const token = getAuthToken ? await getAuthToken() : null;
   const authHeaders: Record<string, string> = token
     ? { Authorization: `Bearer ${token}` }
@@ -103,27 +172,56 @@ export async function runReceiptOcr({
 
   onProgress?.({ progressPct: 12, stage: 'Uploading slip to Python OCR service…' });
 
-  const formData = new FormData();
-  formData.append('file', file);
-  formData.append('sourceHint', slipHint);
-  formData.append('todayIso', todayIso);
+  const buildFormData = () => {
+    const fd = new FormData();
+    fd.append('file', file);
+    fd.append('sourceHint', slipHint);
+    fd.append('todayIso', todayIso);
+    return fd;
+  };
 
-  let uploadRes: Response;
-  try {
-    uploadRes = await fetchImpl(`${normalizedBase}/api/transactions/upload`, {
-      method: 'POST',
-      headers: authHeaders,
-      body: formData,
-      signal,
-    });
-  } catch (error) {
-    if (error instanceof DOMException && error.name === 'AbortError') throw error;
-    throw new Error(
-      'Could not reach the Python OCR service. Start ocr-service (uvicorn on port 8000) or enter details manually.'
-    );
+  const uploadUrl = `${normalizedBase}/api/transactions/upload`;
+  const remoteBackend = !isLocalTarget(normalizedBase);
+  const coldStartRetryDelayMs = pollIntervalMs < 50 ? pollIntervalMs * 2 : 2500;
+  let uploadRes: Response | null = null;
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      uploadRes = await fetchWithTimeout(
+        fetchImpl,
+        uploadUrl,
+        {
+          method: 'POST',
+          headers: authHeaders,
+          body: buildFormData(),
+        },
+        requestTimeoutMs,
+        signal
+      );
+    } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') throw error;
+      const timedOut = error instanceof Error && error.message === '__OCR_TIMEOUT__';
+      throw new Error(formatReachabilityError(normalizedBase, timedOut));
+    }
+
+    const transientColdGateway =
+      remoteBackend && attempt === 0 && [502, 503, 504].includes(uploadRes.status);
+    if (!transientColdGateway) {
+      break;
+    }
+    onProgress?.({ progressPct: 18, stage: 'Waking up Python OCR service (cold start)…' });
+    await sleepWithAbort(coldStartRetryDelayMs, signal);
+  }
+
+  if (!uploadRes) {
+    throw new Error(formatReachabilityError(normalizedBase, false));
   }
 
   if (!uploadRes.ok) {
+    if (uploadRes.status === 401 || uploadRes.status === 403) {
+      const detail = await readApiError(uploadRes, 'Authentication was rejected by the OCR service.');
+      throw new Error(detail);
+    }
     const detail = await readApiError(uploadRes, `Python OCR upload failed (HTTP ${uploadRes.status}).`);
     throw new Error(detail);
   }
@@ -131,19 +229,30 @@ export async function runReceiptOcr({
   const uploaded = (await uploadRes.json()) as UploadResponse;
   onProgress?.({ progressPct: 28, stage: 'Queued in Python RapidOCR worker…' });
 
-  for (let attempt = 0; attempt < 120; attempt += 1) {
+  const maxPollAttempts = 225;
+  for (let attempt = 0; attempt < maxPollAttempts; attempt += 1) {
     await sleepWithAbort(pollIntervalMs, signal);
 
     let pollRes: Response;
     try {
-      pollRes = await fetchImpl(`${normalizedBase}/api/jobs/${encodeURIComponent(uploaded.jobId)}`, {
-        method: 'GET',
-        headers: authHeaders,
-        signal,
-      });
+      pollRes = await fetchWithTimeout(
+        fetchImpl,
+        `${normalizedBase}/api/jobs/${encodeURIComponent(uploaded.jobId)}`,
+        {
+          method: 'GET',
+          headers: authHeaders,
+        },
+        requestTimeoutMs,
+        signal
+      );
     } catch (error) {
       if (error instanceof DOMException && error.name === 'AbortError') throw error;
-      throw new Error('Lost connection to the Python OCR service while checking job status.');
+      const timedOut = error instanceof Error && error.message === '__OCR_TIMEOUT__';
+      throw new Error(
+        timedOut
+          ? formatReachabilityError(normalizedBase, true)
+          : `Lost connection to the Python OCR service${normalizedBase ? ` at ${normalizedBase}` : ''} while checking job status.`
+      );
     }
 
     if (!pollRes.ok) {
@@ -153,7 +262,7 @@ export async function runReceiptOcr({
 
     const job = (await pollRes.json()) as JobResponse;
     onProgress?.({
-      progressPct: job.progressPct ?? Math.min(92, 35 + attempt * 5),
+      progressPct: job.progressPct ?? Math.min(92, 35 + Math.round((attempt / 30) * 45)),
       stage: job.stage ?? 'Running Python OCR…',
     });
 
@@ -171,5 +280,9 @@ export async function runReceiptOcr({
     }
   }
 
-  throw new Error('Python OCR timed out waiting for the extraction job to finish.');
+  throw new Error(
+    remoteBackend
+      ? `Python OCR service at ${normalizedBase} timed out waiting for the extraction job to finish.`
+      : 'Python OCR timed out waiting for the extraction job to finish.'
+  );
 }

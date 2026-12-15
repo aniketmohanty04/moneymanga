@@ -197,3 +197,71 @@ test('preserves multi-transaction history rows returned by Python OCR backend', 
   assert.equal(result.extraction.transactions?.[1].merchant, 'PURPLEFOODS');
   assert.equal(result.extraction.transactions?.[1].category, 'Food');
 });
+
+test('reports remote Render reachability and CORS guidance without localhost instructions', async () => {
+  const file = new File(['png'], 'slip.png', { type: 'image/png' });
+  await assert.rejects(
+    runReceiptOcr({
+      file,
+      todayIso: '2026-12-15',
+      fetchImpl: async () => {
+        throw new TypeError('Failed to fetch');
+      },
+      baseUrl: 'https://moneymanga-ocr.onrender.com/',
+      pollIntervalMs: 1,
+    }),
+    /https:\/\/moneymanga-ocr\.onrender\.com.*CORS_ORIGINS/
+  );
+});
+
+test('retries once when remote Render backend returns transient 503 during cold start', async () => {
+  let uploadCalls = 0;
+  const mockFetch = async (url) => {
+    if (String(url) === 'https://moneymanga-ocr.onrender.com/api/transactions/upload') {
+      uploadCalls += 1;
+      if (uploadCalls === 1) {
+        return new Response('Service starting', { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({ jobId: 'job_cold_ok', status: 'processing', uploadedAt: '2026-12-15T10:00:00Z' }),
+        { status: 202, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        jobId: 'job_cold_ok',
+        status: 'awaiting_confirmation',
+        progressPct: 100,
+        stage: 'Extraction ready for verification',
+        engine: 'opencv+rapidocr',
+        extracted: {
+          merchant: 'Campus Cafe',
+          amount: 80,
+          date: '2026-12-15',
+          category: 'Food',
+          expenseNature: 'variable',
+          paymentMethod: 'UPI - PhonePe',
+          upiRef: '',
+          items: [],
+          confidence: 95,
+          rawText: 'Paid to Campus Cafe Rs. 80',
+          warnings: [],
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const file = new File(['png'], 'slip.png', { type: 'image/png' });
+  const result = await runReceiptOcr({
+    file,
+    todayIso: '2026-12-15',
+    fetchImpl: mockFetch,
+    baseUrl: 'https://moneymanga-ocr.onrender.com/',
+    pollIntervalMs: 1,
+  });
+
+  assert.equal(uploadCalls, 2);
+  assert.equal(result.extraction.merchant, 'Campus Cafe');
+});
+

@@ -47,7 +47,13 @@ export class ApiClient {
   }
 }
 
-export const configuredApiBaseUrl =
-  (import.meta.env?.VITE_API_BASE_URL as string | undefined)?.trim() || '';
+export function normalizeApiBaseUrl(raw: string | undefined): string {
+  if (!raw) return '';
+  return raw.trim().replace(/^['"]|['"]$/g, '').replace(/\/+$/, '');
+}
+
+export const configuredApiBaseUrl = normalizeApiBaseUrl(
+  import.meta.env?.VITE_API_BASE_URL as string | undefined
+);
 
 export const isBackendConfigured = configuredApiBaseUrl.length > 0;
