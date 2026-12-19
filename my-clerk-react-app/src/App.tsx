@@ -33,6 +33,15 @@ const GoalsPage = lazy(() =>
 const SettingsPage = lazy(() =>
   import('./pages/SettingsPage').then((m) => ({ default: m.SettingsPage }))
 );
+const SignInPage = lazy(() =>
+  import('./pages/SignInPage').then((m) => ({ default: m.SignInPage }))
+);
+const SignUpPage = lazy(() =>
+  import('./pages/SignUpPage').then((m) => ({ default: m.SignUpPage }))
+);
+const SsoCallbackPage = lazy(() =>
+  import('./pages/SsoCallbackPage').then((m) => ({ default: m.SsoCallbackPage }))
+);
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -54,10 +63,10 @@ function PageLoadingFallback() {
 export function App() {
   return (
     <QueryClientProvider client={queryClient}>
-      <AppAuthProvider>
+      <BrowserRouter>
+        <AppAuthProvider>
           <UserProfileSync />
-        <FinanceStoreProvider>
-          <BrowserRouter>
+          <FinanceStoreProvider>
             <AppShell>
               <Suspense fallback={<PageLoadingFallback />}>
                 <Routes>
@@ -70,6 +79,9 @@ export function App() {
                   <Route path="/analytics" element={<AnalyticsPage />} />
                   <Route path="/goals" element={<GoalsPage />} />
                   <Route path="/settings" element={<SettingsPage />} />
+                  <Route path="/sign-in/*" element={<SignInPage />} />
+                  <Route path="/sign-up/*" element={<SignUpPage />} />
+                  <Route path="/sso-callback" element={<SsoCallbackPage />} />
                   <Route path="*" element={<Navigate to="/" replace />} />
                 </Routes>
               </Suspense>
@@ -84,9 +96,9 @@ export function App() {
                 },
               }}
             />
-          </BrowserRouter>
-        </FinanceStoreProvider>
-      </AppAuthProvider>
+          </FinanceStoreProvider>
+        </AppAuthProvider>
+      </BrowserRouter>
     </QueryClientProvider>
   );
 }

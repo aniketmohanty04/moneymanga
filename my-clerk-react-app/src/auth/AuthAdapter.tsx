@@ -1,20 +1,13 @@
 import React, { useCallback } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { ClerkProvider, useAuth, useClerk, useUser } from '@clerk/react';
 import { AuthBridgeContext, type AppAuthState, type AuthTokenOptions } from './useAppAuth';
+import {
+  readBrowserClerkConfig,
+  resolveClerkNavigationTarget,
+} from './clerkConfig';
 
-const clerkPublishableKey =
-  (import.meta.env.VITE_CLERK_PUBLISHABLE_KEY as string | undefined)
-    ?.trim()
-    .replace(/^['"]|['"]$/g, '') || '';
-
-const clerkProxyUrl =
-  (import.meta.env.VITE_CLERK_PROXY_URL as string | undefined)
-    ?.trim()
-    .replace(/^['"]|['"]$/g, '')
-    .replace(/\/+$/, '') || '';
-
-const isClerkKeyPresent =
-  clerkPublishableKey.startsWith('pk_') && clerkPublishableKey.length > 10;
+const clerkConfig = readBrowserClerkConfig();
 
 function ClerkAuthBridge({ children }: { children: React.ReactNode }) {
   const { isLoaded, isSignedIn, user } = useUser();
@@ -22,7 +15,7 @@ function ClerkAuthBridge({ children }: { children: React.ReactNode }) {
   const clerk = useClerk();
 
   const handleSignOut = useCallback(async () => {
-    await clerk.signOut({ redirectUrl: '/' });
+    await clerk.signOut({ redirectUrl: clerkConfig.afterSignOutUrl });
   }, [clerk]);
 
   const handleGetToken = useCallback(
@@ -72,15 +65,47 @@ function ClerkAuthBridge({ children }: { children: React.ReactNode }) {
 }
 
 export function AppAuthProvider({ children }: { children: React.ReactNode }) {
-  if (!isClerkKeyPresent) {
+  const navigate = useNavigate();
+
+  const routerPush = useCallback(
+    (to: string) => {
+      const target = resolveClerkNavigationTarget(to, window.location.origin);
+      if (target.mode === 'spa') {
+        navigate(target.path);
+      } else if (target.mode === 'external') {
+        window.location.assign(target.href);
+      }
+    },
+    [navigate]
+  );
+
+  const routerReplace = useCallback(
+    (to: string) => {
+      const target = resolveClerkNavigationTarget(to, window.location.origin);
+      if (target.mode === 'spa') {
+        navigate(target.path, { replace: true });
+      } else if (target.mode === 'external') {
+        window.location.replace(target.href);
+      }
+    },
+    [navigate]
+  );
+
+  if (!clerkConfig.isConfigured) {
     return <>{children}</>;
   }
 
   return (
     <ClerkProvider
-      publishableKey={clerkPublishableKey}
-      proxyUrl={clerkProxyUrl || undefined}
-      afterSignOutUrl="/"
+      publishableKey={clerkConfig.publishableKey}
+      proxyUrl={clerkConfig.proxyUrl || undefined}
+      signInUrl={clerkConfig.signInUrl}
+      signUpUrl={clerkConfig.signUpUrl}
+      signInFallbackRedirectUrl={clerkConfig.signInFallbackRedirectUrl}
+      signUpFallbackRedirectUrl={clerkConfig.signUpFallbackRedirectUrl}
+      afterSignOutUrl={clerkConfig.afterSignOutUrl}
+      routerPush={routerPush}
+      routerReplace={routerReplace}
     >
       <ClerkAuthBridge>{children}</ClerkAuthBridge>
     </ClerkProvider>

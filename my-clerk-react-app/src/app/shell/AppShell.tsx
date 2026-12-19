@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { NavLink, useLocation, useNavigate } from 'react-router-dom';
+import { Link, NavLink, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowLeftRight,
   BarChart3,
@@ -17,7 +17,7 @@ import {
   Target,
   X,
 } from 'lucide-react';
-import { Show, SignInButton, UserButton } from '@clerk/react';
+import { Show, UserButton } from '@clerk/react';
 import { motion } from 'motion/react';
 import { toast } from 'sonner';
 import { useAppAuth } from '../../auth/useAppAuth';
@@ -46,6 +46,13 @@ const PAGE_TITLES: Record<string, string> = {
   '/goals': 'Savings goals',
   '/settings': 'Settings',
 };
+
+function resolvePageTitle(pathname: string): string {
+  if (pathname.startsWith('/sign-in')) return 'Sign in';
+  if (pathname.startsWith('/sign-up')) return 'Create account';
+  if (pathname.startsWith('/sso-callback')) return 'Completing sign-in';
+  return PAGE_TITLES[pathname] ?? 'MoneyManga';
+}
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { state, dashboardMetrics } = useFinanceStore();
@@ -91,7 +98,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     },
   ];
 
-  const currentTitle = PAGE_TITLES[location.pathname] ?? 'MoneyManga';
+  const currentTitle = resolvePageTitle(location.pathname);
   const monthLabel = dashboardMetrics.budgetPeriodMode === 'custom'
     ? dashboardMetrics.budgetPeriodLabel
     : formatMonthLabel(state.activeMonth);
@@ -210,7 +217,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </div>
             {auth.isClerkConfigured ? (
               <Show when="signed-in">
-                <UserButton />
+                <UserButton userProfileMode="modal" />
               </Show>
             ) : null}
           </div>
@@ -237,15 +244,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   </button>
                 </Show>
                 <Show when="signed-out">
-                  <SignInButton mode="modal">
-                    <button
-                      type="button"
-                      className="w-full h-8 inline-flex items-center justify-center gap-1.5 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-raised)]/60 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-raised)] transition-colors cursor-pointer"
-                    >
-                      <LogIn className="w-3.5 h-3.5" strokeWidth={1.5} />
-                      Sign in
-                    </button>
-                  </SignInButton>
+                  <Link
+                    to="/sign-in"
+                    onClick={onNavigate}
+                    className="w-full h-8 inline-flex items-center justify-center gap-1.5 rounded-[7px] border border-[var(--border-hairline)] bg-[var(--bg-raised)]/60 text-[12px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-raised)] transition-colors"
+                  >
+                    <LogIn className="w-3.5 h-3.5" strokeWidth={1.5} />
+                    Sign in
+                  </Link>
                 </Show>
               </>
             ) : (

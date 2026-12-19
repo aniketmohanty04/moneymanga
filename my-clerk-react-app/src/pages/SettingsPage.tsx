@@ -3,7 +3,8 @@ import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
 import { Download, Lock, LogOut, Moon, RotateCcw, Shield, Sun } from 'lucide-react';
-import { Show, SignInButton, SignUpButton, UserButton } from '@clerk/react';
+import { Show, UserButton } from '@clerk/react';
+import { Link } from 'react-router-dom';
 import { toast } from 'sonner';
 import { useAppAuth } from '../auth/useAppAuth';
 import { ConfirmDialog } from '../components/shared/ConfirmDialog';
@@ -433,21 +434,21 @@ export function SettingsPage() {
                   Currently in <strong>Guest mode</strong> (stored locally). Sign in with Clerk to link your profile and separate account storage.
                 </div>
                 <div className="flex items-center gap-2">
-                  <SignInButton mode="modal">
+                  <Link to="/sign-in">
                     <Button variant="secondary" size="sm">
                       Sign in
                     </Button>
-                  </SignInButton>
-                  <SignUpButton mode="modal">
+                  </Link>
+                  <Link to="/sign-up">
                     <Button variant="primary" size="sm">
                       Create Clerk account
                     </Button>
-                  </SignUpButton>
+                  </Link>
                 </div>
               </Show>
               <Show when="signed-in">
                 <div className="flex items-center gap-3">
-                  <UserButton />
+                  <UserButton userProfileMode="modal" />
                   <div>
                     <div className="text-[14px] font-medium text-[var(--text-primary)]">
                       {auth.displayName}
