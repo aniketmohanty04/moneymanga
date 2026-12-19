@@ -272,4 +272,66 @@ def test_clerk_issuer_normalization_and_expired_jwt_rejection(monkeypatch):
         assert "Signature has expired" in str(exc.detail)
 
 
+def test_clerk_proxy_url_and_vercel_pk_live_resolution(monkeypatch):
+    import datetime as dt
+    import jwt as pyjwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from app.auth import ClerkTokenVerifier
+
+    for key in (
+        "CLERK_ISSUER",
+        "CLERK_JWKS_URL",
+        "CLERK_PROXY_URL",
+        "VITE_CLERK_PROXY_URL",
+        "CLERK_PUBLISHABLE_KEY",
+        "VITE_CLERK_PUBLISHABLE_KEY",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    # Even with only a Vercel pk_live_* publishable key (decodes to clerk.moneymanga.vercel.app),
+    # resolver targets the active Vercel Frontend API proxy JWKS instead of unreachable clerk.*.vercel.app.
+    monkeypatch.setenv("CLERK_PUBLISHABLE_KEY", "pk_live_Y2xlcmsubW9uZXltYW5nYS52ZXJjZWwuYXBwJA")
+    pk_verifier = ClerkTokenVerifier()
+    assert pk_verifier._issuer == "https://moneymanga.vercel.app/__clerk"
+    assert pk_verifier._jwks_url == "https://moneymanga.vercel.app/__clerk/.well-known/jwks.json"
+
+    # Explicit CLERK_PROXY_URL sets issuer & JWKS endpoint cleanly even with surrounding tabs/quotes.
+    monkeypatch.setenv("CLERK_PROXY_URL", ' "\thttps://moneymanga.vercel.app/__clerk/" ')
+    proxy_verifier = ClerkTokenVerifier()
+    assert proxy_verifier._issuer == "https://moneymanga.vercel.app/__clerk"
+    assert proxy_verifier._jwks_url == "https://moneymanga.vercel.app/__clerk/.well-known/jwks.json"
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_key = private_key.public_key()
+
+    class _StubKey:
+        key = public_key
+
+    monkeypatch.setattr(proxy_verifier._jwk_client, "get_signing_key_from_jwt", lambda _t: _StubKey())
+    valid_token = pyjwt.encode(
+        {
+            "sub": "user_live_42",
+            "iss": "https://moneymanga.vercel.app/__clerk",
+            "exp": dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60),
+        },
+        private_key,
+        algorithm="RS256",
+    )
+    assert proxy_verifier.verify_bearer(valid_token) == "user_live_42"
+
+
+def test_health_reports_safe_readiness_and_auth_metadata():
+    client = TestClient(app)
+    res = client.get("/health")
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["status"] == "ok"
+    assert payload["engine"] == "python-fastapi-rapidocr-opencv-pymupdf"
+    assert isinstance(payload["ocrEngineReady"], bool)
+    assert isinstance(payload["clerkAuthConfigured"], bool)
+    assert isinstance(payload["allowGuestOcr"], bool)
+    assert "clerkIssuer" in payload
+
+
+
 

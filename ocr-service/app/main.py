@@ -1,20 +1,30 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import os
 import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
-from typing import Any, Literal, Optional
+from typing import Any, AsyncIterator, Literal, Optional
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 
-from .auth import RequestActor, resolve_request_actor
-from .ocr_engine import extract_document_text
+from .auth import (
+    RequestActor,
+    allow_guest_ocr,
+    get_configured_clerk_issuer,
+    is_clerk_configured,
+    resolve_request_actor,
+)
+from .ocr_engine import extract_document_text, get_ocr_engine, is_ocr_engine_ready
 from .parser import SlipHint, parse_ocr_text
+
+_logger = logging.getLogger("moneymanga.ocr")
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 ALLOWED_MIME_TYPES = {
@@ -122,6 +132,7 @@ def _process_job(
                 "warnings": parsed.warnings,
             }
     except Exception as exc:
+        _logger.exception("OCR job %s failed", job_id)
         with _jobs_lock:
             job = _jobs.get(job_id)
             if job:
@@ -129,6 +140,26 @@ def _process_job(
                 job.progressPct = 100
                 job.stage = "OCR extraction failed"
                 job.error = str(exc)
+
+
+def _warm_ocr_engine_in_background() -> None:
+    def _runner() -> None:
+        try:
+            get_ocr_engine()
+        except Exception:
+            _logger.exception("Background RapidOCR warmup failed")
+
+    threading.Thread(
+        target=_runner,
+        name="moneymanga-ocr-warmup",
+        daemon=True,
+    ).start()
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    _warm_ocr_engine_in_background()
+    yield
 
 
 def _parse_cors_origins(raw: str) -> list[str]:
@@ -141,7 +172,11 @@ def _parse_cors_origins(raw: str) -> list[str]:
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="MoneyManga Python OCR Service", version="1.0.0")
+    app = FastAPI(
+        title="MoneyManga Python OCR Service",
+        version="1.0.0",
+        lifespan=_app_lifespan,
+    )
 
     cors_raw = os.getenv(
         "CORS_ORIGINS",
@@ -174,6 +209,10 @@ def create_app() -> FastAPI:
         return {
             "status": "ok",
             "engine": "python-fastapi-rapidocr-opencv-pymupdf",
+            "ocrEngineReady": is_ocr_engine_ready(),
+            "clerkAuthConfigured": is_clerk_configured(),
+            "clerkIssuer": get_configured_clerk_issuer(),
+            "allowGuestOcr": allow_guest_ocr(),
         }
 
     @app.post("/api/transactions/upload", status_code=202)

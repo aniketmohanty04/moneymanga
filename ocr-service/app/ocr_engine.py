@@ -22,18 +22,23 @@ def get_ocr_engine() -> RapidOCR:
     return _ocr_instance
 
 
+def is_ocr_engine_ready() -> bool:
+    return _ocr_instance is not None
+
+
 def preprocess_bgr_image(bgr: np.ndarray) -> np.ndarray:
     height, width = bgr.shape[:2]
     if height <= 0 or width <= 0:
         return bgr
 
-    max_dim = 2200
-    min_width = 1100
+    max_dim = 1600
+    min_long_edge = 850
+    long_edge = max(width, height)
     scale = 1.0
-    if width < min_width:
-        scale = min(2.0, min_width / max(1, width))
+    if long_edge < min_long_edge:
+        scale = min(2.0, min_long_edge / max(1, long_edge))
     if max(width * scale, height * scale) > max_dim:
-        scale = max_dim / max(width, height)
+        scale = max_dim / long_edge
 
     if abs(scale - 1.0) > 0.05:
         interp = cv2.INTER_CUBIC if scale > 1.0 else cv2.INTER_AREA
@@ -130,11 +135,11 @@ def extract_document_text(file_bytes: bytes, content_type: str) -> tuple[str, Op
             if len(combined_pdf_text) >= 20:
                 return combined_pdf_text, None, "pymupdf-text"
 
-            # Scanned / image-only PDF: rasterize up to 3 pages at 200 DPI and run RapidOCR
+            # Scanned / image-only PDF: rasterize up to 3 pages at 150 DPI and run RapidOCR
             ocr_pages: list[str] = []
             confidences: list[float] = []
             for page in doc[:3]:
-                pix = page.get_pixmap(dpi=200, alpha=False)
+                pix = page.get_pixmap(dpi=150, alpha=False)
                 img_array = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
                 bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
                 page_ocr, page_conf = _run_rapidocr_on_bgr(bgr)

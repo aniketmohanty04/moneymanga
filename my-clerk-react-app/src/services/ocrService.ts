@@ -47,7 +47,38 @@ const ALLOWED_OCR_TYPES = new Set([
   'image/webp',
   'application/pdf',
 ]);
+const ALLOWED_OCR_EXTENSIONS = /\.(?:jpe?g|png|webp|pdf)$/i;
 const MAX_OCR_BYTES = 10 * 1024 * 1024;
+const TRANSIENT_GATEWAY_STATUSES = new Set([502, 503, 504]);
+
+function isAllowedOcrFile(file: File): boolean {
+  if (file.type && ALLOWED_OCR_TYPES.has(file.type.toLowerCase())) {
+    return true;
+  }
+  return !file.type && ALLOWED_OCR_EXTENSIONS.test(file.name);
+}
+
+export async function warmOcrService(
+  baseUrl = configuredApiBaseUrl,
+  fetchImpl: typeof fetch = fetch
+): Promise<void> {
+  const normalizedBase = normalizeApiBaseUrl(baseUrl);
+  if (!normalizedBase || isLocalTarget(normalizedBase)) {
+    return;
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    await fetchImpl(`${normalizedBase}/health`, {
+      method: 'GET',
+      signal: controller.signal,
+    });
+  } catch {
+    // Opportunistic cold-start warmup should never surface errors on mount.
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
@@ -232,10 +263,10 @@ export async function runReceiptOcr({
   onProgress,
   fetchImpl = fetch,
   baseUrl = configuredApiBaseUrl,
-  pollIntervalMs = 400,
+  pollIntervalMs,
   requestTimeoutMs = 65_000,
 }: RunOcrOptions): Promise<RunOcrOutcome> {
-  if (!ALLOWED_OCR_TYPES.has(file.type)) {
+  if (!isAllowedOcrFile(file)) {
     throw new Error('Choose a JPG, PNG, WebP, or PDF file for Python OCR.');
   }
   if (file.size <= 0 || file.size > MAX_OCR_BYTES) {
@@ -261,10 +292,15 @@ export async function runReceiptOcr({
 
   const uploadUrl = `${normalizedBase}/api/transactions/upload`;
   const remoteBackend = !isLocalTarget(normalizedBase);
-  const coldStartRetryDelayMs = pollIntervalMs < 50 ? pollIntervalMs * 2 : 2500;
+  const fastTestMode = pollIntervalMs !== undefined && pollIntervalMs < 50;
+  const effectivePollIntervalMs = pollIntervalMs ?? (remoteBackend ? 1000 : 400);
+  const coldStartDelaysMs = fastTestMode
+    ? [2, 2, 2, 2, 2]
+    : [2500, 4000, 6000, 8000, 10000];
+  const maxUploadAttempts = remoteBackend ? coldStartDelaysMs.length + 1 : 1;
   let uploadRes: Response | null = null;
 
-  for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let attempt = 0; attempt < maxUploadAttempts; attempt += 1) {
     try {
       uploadRes = await fetchWithFreshAuth(
         fetchImpl,
@@ -287,12 +323,17 @@ export async function runReceiptOcr({
     }
 
     const transientColdGateway =
-      remoteBackend && attempt === 0 && [502, 503, 504].includes(uploadRes.status);
+      remoteBackend &&
+      attempt < maxUploadAttempts - 1 &&
+      TRANSIENT_GATEWAY_STATUSES.has(uploadRes.status);
     if (!transientColdGateway) {
       break;
     }
-    onProgress?.({ progressPct: 18, stage: 'Waking up Python OCR service (cold start)…' });
-    await sleepWithAbort(coldStartRetryDelayMs, signal);
+    onProgress?.({
+      progressPct: Math.min(24, 15 + attempt * 2),
+      stage: `Waking up Python OCR service (cold start, retry ${attempt + 1}/${maxUploadAttempts - 1})…`,
+    });
+    await sleepWithAbort(coldStartDelaysMs[attempt] ?? 2500, signal);
   }
 
   if (!uploadRes) {
@@ -302,6 +343,11 @@ export async function runReceiptOcr({
   if (!uploadRes.ok) {
     if (uploadRes.status === 401 || uploadRes.status === 403) {
       const detail = await readApiError(uploadRes, 'Authentication was rejected by the OCR service.');
+      if (/Unable to find a signing key|Invalid issuer|verifier is not configured/i.test(detail)) {
+        throw new Error(
+          `${detail} Confirm the OCR service Clerk configuration matches this deployment's Clerk Production instance.`
+        );
+      }
       throw new Error(`${detail} Please sign in again and retry.`);
     }
     const detail = await readApiError(uploadRes, `Python OCR upload failed (HTTP ${uploadRes.status}).`);
@@ -311,9 +357,10 @@ export async function runReceiptOcr({
   const uploaded = (await uploadRes.json()) as UploadResponse;
   onProgress?.({ progressPct: 28, stage: 'Queued in Python RapidOCR worker…' });
 
-  const maxPollAttempts = 225;
+  const maxPollAttempts = pollIntervalMs === undefined && remoteBackend ? 150 : 225;
+  let consecutivePollBlips = 0;
   for (let attempt = 0; attempt < maxPollAttempts; attempt += 1) {
-    await sleepWithAbort(pollIntervalMs, signal);
+    await sleepWithAbort(effectivePollIntervalMs, signal);
 
     let pollRes: Response;
     try {
@@ -333,6 +380,10 @@ export async function runReceiptOcr({
         throw error;
       }
       const timedOut = error instanceof Error && error.message === '__OCR_TIMEOUT__';
+      if (!timedOut && remoteBackend && consecutivePollBlips < 3 && attempt < maxPollAttempts - 1) {
+        consecutivePollBlips += 1;
+        continue;
+      }
       throw new Error(
         timedOut
           ? formatReachabilityError(normalizedBase, true)
@@ -345,9 +396,20 @@ export async function runReceiptOcr({
         const detail = await readApiError(pollRes, 'Authentication was rejected while polling OCR job.');
         throw new Error(`${detail} Please sign in again and retry.`);
       }
+      if (
+        remoteBackend &&
+        TRANSIENT_GATEWAY_STATUSES.has(pollRes.status) &&
+        consecutivePollBlips < 3 &&
+        attempt < maxPollAttempts - 1
+      ) {
+        consecutivePollBlips += 1;
+        continue;
+      }
       const detail = await readApiError(pollRes, `OCR job status failed (HTTP ${pollRes.status}).`);
       throw new Error(detail);
     }
+
+    consecutivePollBlips = 0;
 
     const job = (await pollRes.json()) as JobResponse;
     onProgress?.({

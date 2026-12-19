@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { runReceiptOcr } from './ocrService.ts';
+import { runReceiptOcr, warmOcrService } from './ocrService.ts';
 
 test('uploads image to Python OCR backend, sends Bearer token, polls job, and returns extracted receipt', async () => {
   const requests = [];
@@ -443,6 +443,84 @@ test('proactively refreshes nearly-expired Clerk JWT via skipCache before sendin
   assert.equal(result.extraction.merchant, 'Campus Mart');
   assert.deepEqual(seenAuth, [`Bearer ${freshJwt}`, `Bearer ${freshJwt}`]);
   assert.deepEqual(skipCacheFlags, [false, true, false, true]);
+});
+
+test('survives multiple Render cold-start 502 responses and transient mid-poll network blip', async () => {
+  let uploadCalls = 0;
+  let pollCalls = 0;
+
+  const mockFetch = async (url) => {
+    if (String(url).endsWith('/api/transactions/upload')) {
+      uploadCalls += 1;
+      if (uploadCalls <= 3) {
+        return new Response('Deploying', { status: 502 });
+      }
+      return new Response(
+        JSON.stringify({ jobId: 'job_multi_cold', status: 'processing', uploadedAt: '2026-12-19T14:00:00Z' }),
+        { status: 202, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+
+    pollCalls += 1;
+    if (pollCalls === 1) {
+      throw new TypeError('Failed to fetch');
+    }
+    if (pollCalls === 2) {
+      return new Response('Bad gateway', { status: 502 });
+    }
+    return new Response(
+      JSON.stringify({
+        jobId: 'job_multi_cold',
+        status: 'awaiting_confirmation',
+        progressPct: 100,
+        stage: 'Extraction ready for verification',
+        engine: 'opencv+rapidocr',
+        extracted: {
+          merchant: 'Campus Tea',
+          amount: 25,
+          date: '2026-12-19',
+          category: 'Food',
+          expenseNature: 'variable',
+          paymentMethod: 'UPI - GPay',
+          upiRef: '',
+          items: [],
+          confidence: 98,
+          rawText: 'Paid to Campus Tea Rs 25',
+          warnings: [],
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  // Also covers empty file.type fallback when file extension is valid (.png)
+  const file = new File(['png-bytes'], 'slip-from-gallery.png', { type: '' });
+  const result = await runReceiptOcr({
+    file,
+    todayIso: '2026-12-19',
+    fetchImpl: mockFetch,
+    baseUrl: 'https://moneymanga-ocr.onrender.com',
+    pollIntervalMs: 1,
+  });
+
+  assert.equal(uploadCalls, 4);
+  assert.equal(pollCalls, 3);
+  assert.equal(result.extraction.merchant, 'Campus Tea');
+});
+
+test('warmOcrService pings /health on remote backend only and ignores failures', async () => {
+  const pinged = [];
+  await warmOcrService('http://127.0.0.1:8000', async (url) => {
+    pinged.push(String(url));
+    return new Response('{}', { status: 200 });
+  });
+  assert.equal(pinged.length, 0);
+
+  await warmOcrService('https://moneymanga-ocr.onrender.com/', async (url) => {
+    pinged.push(String(url));
+    throw new TypeError('sleeping');
+  });
+  assert.deepEqual(pinged, ['https://moneymanga-ocr.onrender.com/health']);
 });
 
 

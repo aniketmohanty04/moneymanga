@@ -27,7 +27,7 @@ import type { OcrExtractedTransaction, ReceiptLineItem } from '../domain/ocrPars
 import { isValidIsoDate } from '../domain/recurringCalculations.ts';
 import { formatINR, formatShortDate } from '../domain/formatters';
 import type { ScanState } from '../domain/types';
-import { runReceiptOcr } from '../services/ocrService';
+import { runReceiptOcr, warmOcrService } from '../services/ocrService';
 import { useFinanceStore } from '../store/useFinanceStore';
 
 const scanFormSchema = z.object({
@@ -139,6 +139,7 @@ export function ScannerPage() {
   }, [uploadedPreviewUrl]);
 
   useEffect(() => {
+    void warmOcrService();
     return () => {
       scanAbortRef.current?.abort();
     };
