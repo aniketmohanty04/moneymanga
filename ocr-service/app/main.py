@@ -86,15 +86,22 @@ def _process_job(
     slip_hint: SlipHint,
     today_iso: str,
 ) -> None:
-    try:
+    def _update_progress(pct: int, stage: str) -> None:
         with _jobs_lock:
             job = _jobs.get(job_id)
-            if not job:
-                return
-            job.progressPct = 35
-            job.stage = "Preprocessing & running Python RapidOCR…"
+            if job and job.status == "processing":
+                job.progressPct = pct
+                job.stage = stage
 
-        raw_text, confidence, engine_label = extract_document_text(file_bytes, content_type)
+    try:
+        _update_progress(20, "Preparing document for Python OCR…")
+
+        raw_text, confidence, engine_label = extract_document_text(
+            file_bytes,
+            content_type,
+            progress_cb=_update_progress,
+        )
+        _update_progress(94, "Parsing merchant, ₹ amount, and UPI details…")
         parsed = parse_ocr_text(
             text=raw_text,
             confidence=confidence,

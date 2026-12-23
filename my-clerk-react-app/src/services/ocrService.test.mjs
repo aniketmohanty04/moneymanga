@@ -523,5 +523,67 @@ test('warmOcrService pings /health on remote backend only and ignores failures',
   assert.deepEqual(pinged, ['https://moneymanga-ocr.onrender.com/health']);
 });
 
+test('emits image preparation stage and forwards dynamic backend progress stages cleanly', async () => {
+  const stages = [];
+  let pollStep = 0;
+  const mockFetch = async (url) => {
+    if (String(url).endsWith('/api/transactions/upload')) {
+      return new Response(
+        JSON.stringify({ jobId: 'job_stages', status: 'processing', uploadedAt: '2026-12-23T17:50:00Z' }),
+        { status: 202, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    pollStep += 1;
+    if (pollStep === 1) {
+      return new Response(
+        JSON.stringify({
+          jobId: 'job_stages',
+          status: 'processing',
+          progressPct: 62,
+          stage: 'Recognizing text (12/24 regions)…',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        jobId: 'job_stages',
+        status: 'awaiting_confirmation',
+        progressPct: 100,
+        stage: 'Extraction ready for verification',
+        engine: 'opencv+rapidocr',
+        extracted: {
+          merchant: 'Cafeteria',
+          amount: 60,
+          date: '2026-12-23',
+          category: 'Food',
+          expenseNature: 'variable',
+          paymentMethod: 'UPI - PhonePe',
+          upiRef: '',
+          items: [],
+          confidence: 97,
+          rawText: 'Paid to Cafeteria Rs 60',
+          warnings: [],
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } }
+    );
+  };
+
+  const file = new File(['png-bytes'], 'cafe.png', { type: 'image/png' });
+  await runReceiptOcr({
+    file,
+    todayIso: '2026-12-23',
+    fetchImpl: mockFetch,
+    baseUrl: 'https://moneymanga-ocr.onrender.com',
+    pollIntervalMs: 1,
+    onProgress: (update) => stages.push(update),
+  });
+
+  assert.ok(stages.some((u) => u.progressPct === 10 && u.stage.includes('Preparing image')));
+  assert.ok(stages.some((u) => u.progressPct === 62 && u.stage.includes('Recognizing text')));
+  assert.equal(stages[stages.length - 1].progressPct, 100);
+});
+
 
 

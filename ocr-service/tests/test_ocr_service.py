@@ -333,5 +333,26 @@ def test_health_reports_safe_readiness_and_auth_metadata():
     assert "clerkIssuer" in payload
 
 
+def test_onnx_threads_pin_to_single_thread_on_render_and_report_staged_progress(monkeypatch):
+    from app.ocr_engine import _resolve_onnx_threads, extract_document_text
+
+    monkeypatch.delenv("ONNX_INTRA_THREADS", raising=False)
+    monkeypatch.setenv("RENDER", "true")
+    assert _resolve_onnx_threads() == 1
+
+    seen: list[tuple[int, str]] = []
+    png_bytes = _render_receipt_png(["Paid to Mess Hall", "Rs. 95.00", "19 Dec 2026"])
+    txt, _conf, eng = extract_document_text(
+        png_bytes,
+        "image/png",
+        progress_cb=lambda pct, stage: seen.append((pct, stage)),
+    )
+    assert eng == "opencv+rapidocr"
+    assert "Mess Hall" in txt
+    assert len(seen) >= 4
+    assert [pct for pct, _ in seen] == sorted(pct for pct, _ in seen)
+
+
+
 
 

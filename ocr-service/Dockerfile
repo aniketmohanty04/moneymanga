@@ -20,11 +20,11 @@ COPY requirements.txt ./requirements.txt
 RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
-# Pre-download and verify RapidOCR ONNX models during image build so requests
-# and container cold starts never fetch models at runtime.
-RUN python -c "from rapidocr import RapidOCR; RapidOCR()"
-
 COPY app ./app
+
+# Pre-download and verify the exact configured RapidOCR ONNX models during image build
+# so requests and container cold starts never fetch models at runtime.
+RUN python -c "from app.ocr_engine import get_ocr_engine; get_ocr_engine()"
 
 RUN adduser --disabled-password --gecos "" appuser \
     && chown -R appuser:appuser /app
