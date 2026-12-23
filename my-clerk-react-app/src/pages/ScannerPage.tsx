@@ -23,7 +23,12 @@ import { Button } from '../components/ui/Button';
 import { detectPossibleDuplicate, type DuplicateMatch } from '../domain/duplicateDetector';
 import { CATEGORIES, EXPENSE_CATEGORIES, INCOME_CATEGORIES } from '../domain/financeEngine';
 import { getLocalIsoDate } from '../domain/financeCalculations';
-import type { OcrExtractedTransaction, ReceiptLineItem } from '../domain/ocrParser';
+import type { OcrExtractionResult, ReceiptLineItem } from '../domain/ocrParser';
+import {
+  annotateCrossFileBatchOverlaps,
+  buildBatchRowsFromExtraction,
+  type BatchReviewRow,
+} from '../domain/scannerBatch';
 import { isValidIsoDate } from '../domain/recurringCalculations.ts';
 import { formatINR, formatShortDate } from '../domain/formatters';
 import type { ScanState } from '../domain/types';
@@ -59,10 +64,18 @@ const scanFormSchema = z.object({
 
 type ScanFormValues = z.infer<typeof scanFormSchema>;
 
-interface BatchReviewRow extends OcrExtractedTransaction {
-  rowId: string;
-  included: boolean;
-  keepDuplicate: boolean;
+interface UploadedSlipFile {
+  id: string;
+  file: File;
+  name: string;
+  previewUrl: string | null;
+  status: 'queued' | 'processing' | 'done' | 'failed';
+  stage?: string;
+  error?: string;
+  confidence?: number | null;
+  engine?: string;
+  txCount?: number;
+  rawText?: string;
 }
 
 const STATE_LABELS: Record<ScanState, string> = {
@@ -81,9 +94,9 @@ export function ScannerPage() {
 
   const [scanState, setScanState] = useState<ScanState>('idle');
   const [slipKind, setSlipKind] = useState<'phonepe' | 'gpay' | 'upi' | 'receipt'>('upi');
-  const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
-  const [uploadedFile, setUploadedFile] = useState<File | null>(null);
-  const [uploadedPreviewUrl, setUploadedPreviewUrl] = useState<string | null>(null);
+  const [uploadedSlips, setUploadedSlips] = useState<UploadedSlipFile[]>([]);
+  const [selectedPreviewId, setSelectedPreviewId] = useState<string | null>(null);
+  const [isDragOver, setIsDragOver] = useState(false);
   const [duplicateMatch, setDuplicateMatch] = useState<DuplicateMatch | null>(null);
   const [pendingValues, setPendingValues] = useState<ScanFormValues | null>(null);
   const [completionSummary, setCompletionSummary] = useState<string>('');
@@ -103,17 +116,33 @@ export function ScannerPage() {
   const [attachBatchProof, setAttachBatchProof] = useState(false);
   const saveInFlight = useRef(false);
   const scanAbortRef = useRef<AbortController | null>(null);
+  const addMoreInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadedSlipsRef = useRef<UploadedSlipFile[]>([]);
   const latestAuthRef = useRef(auth);
+
+  useEffect(() => {
+    uploadedSlipsRef.current = uploadedSlips;
+  }, [uploadedSlips]);
 
   useEffect(() => {
     latestAuthRef.current = auth;
   }, [auth]);
+
+  const activePreviewSlip =
+    uploadedSlips.find((item) => item.id === selectedPreviewId) ?? uploadedSlips[0] ?? null;
+  const uploadedFile = activePreviewSlip?.file ?? null;
+  const uploadedFileName =
+    uploadedSlips.length > 1
+      ? `${uploadedSlips.length} files selected`
+      : activePreviewSlip?.name ?? null;
+  const uploadedPreviewUrl = activePreviewSlip?.previewUrl ?? null;
 
   const todayIso = getLocalIsoDate();
 
   const {
     register,
     handleSubmit,
+    getValues,
     reset,
     formState: { errors, isSubmitting },
   } = useForm<ScanFormValues>({
@@ -131,96 +160,255 @@ export function ScannerPage() {
   });
 
   useEffect(() => {
-    return () => {
-      if (uploadedPreviewUrl) {
-        URL.revokeObjectURL(uploadedPreviewUrl);
-      }
-    };
-  }, [uploadedPreviewUrl]);
-
-  useEffect(() => {
     void warmOcrService();
     return () => {
       scanAbortRef.current?.abort();
+      for (const slip of uploadedSlipsRef.current) {
+        if (slip.previewUrl) URL.revokeObjectURL(slip.previewUrl);
+      }
     };
   }, []);
 
-  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (isSaving) return;
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const revokeSlipUrls = (slips: UploadedSlipFile[]) => {
+    for (const slip of slips) {
+      if (slip.previewUrl) URL.revokeObjectURL(slip.previewUrl);
+    }
+  };
+
+  const createSlipEntry = (file: File): UploadedSlipFile => ({
+    id: crypto.randomUUID(),
+    file,
+    name: file.name,
+    previewUrl:
+      file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')
+        ? null
+        : URL.createObjectURL(file),
+    status: 'queued',
+  });
+
+  const processSelectedFiles = async (selectedFiles: File[], appendToExisting = false) => {
+    if (isSaving || selectedFiles.length === 0) return;
 
     scanAbortRef.current?.abort();
     const controller = new AbortController();
     scanAbortRef.current = controller;
 
-    if (uploadedPreviewUrl) URL.revokeObjectURL(uploadedPreviewUrl);
-    const objectUrl = URL.createObjectURL(file);
-    setUploadedPreviewUrl(objectUrl);
-    setUploadedFileName(file.name);
-    setUploadedFile(file);
+    const incomingSlips = selectedFiles.map(createSlipEntry);
+
+    let baselineSlips: UploadedSlipFile[] = [];
+    let baselineRows: BatchReviewRow[] = [];
+    let baselineWarnings: string[] = [];
+
+    if (appendToExisting) {
+      baselineSlips = uploadedSlips;
+      baselineWarnings = [...ocrWarnings];
+      if (batchRows.length > 0) {
+        baselineRows = batchRows;
+      } else if (scanState === 'awaiting_confirmation') {
+        const single = getValues();
+        const originSlip = uploadedSlips[0];
+        if (single.merchant.trim() || single.amount > 0) {
+          baselineRows = [
+            {
+              type: 'expense',
+              merchant: single.merchant,
+              amount: Number.isFinite(single.amount) ? single.amount : 0,
+              date: single.date,
+              category: single.category,
+              expenseNature: single.expenseNature,
+              paymentMethod: single.paymentMethod,
+              upiRef: single.upiRef?.trim() ?? '',
+              notes: single.notes?.trim() ?? '',
+              rowId: `single-${crypto.randomUUID()}`,
+              included: true,
+              keepDuplicate: false,
+              sourceFileId: originSlip?.id ?? 'manual',
+              sourceFileName: originSlip?.name ?? 'Current slip',
+              items: extractedItems.length > 0 ? extractedItems : undefined,
+            },
+          ];
+        }
+      }
+    } else {
+      revokeSlipUrls(uploadedSlips);
+      setDuplicateMatch(null);
+      setPendingValues(null);
+      setKeepBothConfirmation(false);
+      setCompletionSummary('');
+      setOcrErrorDetail(null);
+      setOcrConfidence(null);
+      setOcrEngine(null);
+      setOcrWarnings([]);
+      setRawOcrText('');
+      setShowRawOcr(false);
+      setExtractedItems([]);
+      setBatchRows([]);
+      setAttachBatchProof(false);
+    }
+
+    const allSlips = [...baselineSlips, ...incomingSlips];
+    setUploadedSlips(allSlips);
+    setSelectedPreviewId((prev) =>
+      appendToExisting && prev ? prev : incomingSlips[0]?.id ?? null
+    );
     setSubmissionId(crypto.randomUUID());
-    setDuplicateMatch(null);
-    setPendingValues(null);
-    setKeepBothConfirmation(false);
-    setCompletionSummary('');
-    setOcrErrorDetail(null);
-    setOcrConfidence(null);
-    setOcrEngine(null);
-    setOcrWarnings([]);
-    setRawOcrText('');
-    setShowRawOcr(false);
-    setExtractedItems([]);
-    setBatchRows([]);
-    setAttachBatchProof(false);
     setOcrProgress(5);
-    setOcrStage('Preparing file…');
+    setOcrStage(
+      allSlips.length > 1
+        ? `Preparing ${allSlips.length} slips for Python OCR…`
+        : 'Preparing file…'
+    );
     setScanState('uploaded');
 
-    try {
-      setScanState('processing');
-      const outcome = await runReceiptOcr({
-        file,
-        slipHint: slipKind,
-        todayIso,
-        getAuthToken: auth.isSignedIn
-          ? (options) => latestAuthRef.current.getToken(options)
-          : undefined,
-        signal: controller.signal,
-        onProgress: ({ progressPct, stage }) => {
-          setOcrProgress(progressPct);
-          setOcrStage(stage);
-        },
-      });
+    const collectedNewRows: BatchReviewRow[] = [];
+    const collectedWarnings = [...baselineWarnings];
+    const confidences: number[] = [];
+    const engines = new Set<string>();
+    const rawSections: Array<{ id: string; name: string; rawText: string }> = baselineSlips
+      .filter((s) => s.rawText)
+      .map((s) => ({ id: s.id, name: s.name, rawText: s.rawText ?? '' }));
+    for (const s of baselineSlips) {
+      if (typeof s.confidence === 'number') confidences.push(s.confidence);
+      if (s.engine) engines.add(s.engine);
+    }
+
+    let lastSingleOutcome: { fileName: string; extraction: OcrExtractionResult; engine: string } | null = null;
+    let firstError: string | null = null;
+
+    setScanState('processing');
+
+    for (let idx = 0; idx < incomingSlips.length; idx += 1) {
       if (controller.signal.aborted) return;
+      const slip = incomingSlips[idx];
+      const displayPos = baselineSlips.length + idx + 1;
+      const prefix = allSlips.length > 1 ? `Slip ${displayPos}/${allSlips.length} (${slip.name}): ` : '';
 
-      const parsed = outcome.extraction;
-      if (!parsed.rawText) {
-        setOcrErrorDetail('Python OCR could not read text from this file. Try a sharper image or enter details manually.');
-        setScanState('failed');
-        return;
-      }
+      setUploadedSlips((prev) =>
+        prev.map((item) => (item.id === slip.id ? { ...item, status: 'processing' } : item))
+      );
 
-      setOcrConfidence(parsed.confidence);
-      setOcrEngine(outcome.engine);
-      setOcrWarnings(parsed.warnings);
-      setRawOcrText(parsed.rawText);
-      setExtractedItems(parsed.items);
+      try {
+        const outcome = await runReceiptOcr({
+          file: slip.file,
+          slipHint: slipKind,
+          todayIso,
+          getAuthToken: auth.isSignedIn
+            ? (options) => latestAuthRef.current.getToken(options)
+            : undefined,
+          signal: controller.signal,
+          onProgress: ({ progressPct, stage }) => {
+            const overallPct =
+              allSlips.length > 1
+                ? Math.min(
+                    98,
+                    Math.max(
+                      5,
+                      Math.round((((baselineSlips.length + idx) + progressPct / 100) / allSlips.length) * 100)
+                    )
+                  )
+                : progressPct;
+            setOcrProgress(overallPct);
+            setOcrStage(`${prefix}${stage}`);
+            setUploadedSlips((prev) =>
+              prev.map((item) =>
+                item.id === slip.id ? { ...item, status: 'processing', stage } : item
+              )
+            );
+          },
+        });
+        if (controller.signal.aborted) return;
 
-      if (parsed.transactions && parsed.transactions.length > 1) {
-        setBatchRows(
-          parsed.transactions.map((tx, idx) => ({
-            ...tx,
-            rowId: `${idx}-${crypto.randomUUID()}`,
-            included: true,
-            keepDuplicate: false,
-          }))
+        const parsed = outcome.extraction;
+        if (!parsed.rawText) {
+          const emptyMsg = 'Python OCR could not read text from this file.';
+          firstError ??= `${slip.name}: ${emptyMsg}`;
+          if (allSlips.length > 1) {
+            collectedWarnings.push(`${slip.name}: ${emptyMsg}`);
+          }
+          setUploadedSlips((prev) =>
+            prev.map((item) =>
+              item.id === slip.id ? { ...item, status: 'failed', error: emptyMsg } : item
+            )
+          );
+          continue;
+        }
+
+        const slipRows = buildBatchRowsFromExtraction(parsed, {
+          fileId: slip.id,
+          fileName: slip.name,
+        });
+        collectedNewRows.push(...slipRows);
+        rawSections.push({ id: slip.id, name: slip.name, rawText: parsed.rawText });
+        engines.add(outcome.engine);
+        if (typeof parsed.confidence === 'number') {
+          confidences.push(parsed.confidence);
+        }
+        for (const warn of parsed.warnings) {
+          collectedWarnings.push(allSlips.length > 1 ? `[${slip.name}] ${warn}` : warn);
+        }
+
+        lastSingleOutcome = { fileName: slip.name, extraction: parsed, engine: outcome.engine };
+        setUploadedSlips((prev) =>
+          prev.map((item) =>
+            item.id === slip.id
+              ? {
+                  ...item,
+                  status: 'done',
+                  confidence: parsed.confidence,
+                  engine: outcome.engine,
+                  txCount: slipRows.length,
+                  rawText: parsed.rawText,
+                }
+              : item
+          )
         );
-      } else {
-        setBatchRows([]);
+      } catch (error) {
+        if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
+          return;
+        }
+        const message = error instanceof Error ? error.message : 'OCR could not process this file.';
+        firstError ??= allSlips.length > 1 ? `${slip.name}: ${message}` : message;
+        if (allSlips.length > 1) {
+          collectedWarnings.push(`${slip.name}: ${message}`);
+        }
+        setUploadedSlips((prev) =>
+          prev.map((item) =>
+            item.id === slip.id ? { ...item, status: 'failed', error: message } : item
+          )
+        );
       }
+    }
 
+    if (controller.signal.aborted) return;
+
+    const combinedRows = annotateCrossFileBatchOverlaps([...baselineRows, ...collectedNewRows]);
+    if (combinedRows.length === 0) {
+      setOcrErrorDetail(
+        firstError ?? 'Python OCR could not read text from the uploaded file(s). Try sharper images or enter details manually.'
+      );
+      setScanState('failed');
+      return;
+    }
+
+    const avgConfidence =
+      confidences.length > 0
+        ? Math.round(confidences.reduce((sum, val) => sum + val, 0) / confidences.length)
+        : null;
+    const engineSummary = engines.size > 0 ? Array.from(engines).join(', ') : null;
+    const combinedRawText =
+      allSlips.length === 1
+        ? rawSections[0]?.rawText ?? ''
+        : rawSections.map((sec) => `=== ${sec.name} ===\n${sec.rawText}`).join('\n\n');
+
+    setOcrConfidence(avgConfidence);
+    setOcrEngine(engineSummary);
+    setOcrWarnings(collectedWarnings);
+    setRawOcrText(combinedRawText);
+
+    if (allSlips.length === 1 && combinedRows.length === 1 && lastSingleOutcome) {
+      const parsed = lastSingleOutcome.extraction;
+      setExtractedItems(parsed.items);
+      setBatchRows([]);
       reset({
         merchant: parsed.merchant,
         amount: parsed.amount ?? 0,
@@ -229,27 +417,48 @@ export function ScannerPage() {
         paymentMethod: parsed.paymentMethod,
         expenseNature: parsed.expenseNature,
         upiRef: parsed.upiRef,
-        notes: parsed.items.length > 0
-          ? `${parsed.items.length} line item${parsed.items.length === 1 ? '' : 's'} from ${file.name}`
-          : `Proof: ${file.name}`,
+        notes:
+          parsed.items.length > 0
+            ? `${parsed.items.length} line item${parsed.items.length === 1 ? '' : 's'} from ${lastSingleOutcome.fileName}`
+            : `Proof: ${lastSingleOutcome.fileName}`,
       });
-      setScanState('awaiting_confirmation');
-    } catch (error) {
-      if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) {
-        return;
-      }
-      setOcrErrorDetail(error instanceof Error ? error.message : 'OCR could not process this file.');
-      setScanState('failed');
+    } else {
+      setExtractedItems([]);
+      setBatchRows(combinedRows);
     }
+
+    setScanState('awaiting_confirmation');
+  };
+
+  const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (selected.length === 0) return;
+    await processSelectedFiles(selected, false);
+  };
+
+  const handleAddMoreChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const selected = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (selected.length === 0) return;
+    await processSelectedFiles(selected, true);
+  };
+
+  const handleDropFiles = async (e: React.DragEvent<HTMLLabelElement>) => {
+    e.preventDefault();
+    setIsDragOver(false);
+    const dropped = e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+    if (dropped.length === 0) return;
+    await processSelectedFiles(dropped, false);
   };
 
   const handleSupportingFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (uploadedPreviewUrl) URL.revokeObjectURL(uploadedPreviewUrl);
-    setUploadedPreviewUrl(URL.createObjectURL(file));
-    setUploadedFileName(file.name);
-    setUploadedFile(file);
+    revokeSlipUrls(uploadedSlips);
+    const entry = createSlipEntry(file);
+    setUploadedSlips([entry]);
+    setSelectedPreviewId(entry.id);
   };
 
   const simulateErrorState = () => {
@@ -360,12 +569,9 @@ export function ScannerPage() {
   const resetScanner = () => {
     if (isSaving) return;
     scanAbortRef.current?.abort();
-    if (uploadedPreviewUrl) {
-      URL.revokeObjectURL(uploadedPreviewUrl);
-      setUploadedPreviewUrl(null);
-    }
-    setUploadedFileName(null);
-    setUploadedFile(null);
+    revokeSlipUrls(uploadedSlips);
+    setUploadedSlips([]);
+    setSelectedPreviewId(null);
     setSubmissionId(crypto.randomUUID());
     setDuplicateMatch(null);
     setPendingValues(null);
@@ -462,18 +668,21 @@ export function ScannerPage() {
         savedCount += 1;
         savedTotal += cleanAmount;
 
-        if (attachBatchProof && uploadedFile) {
+        const sourceFile =
+          uploadedSlips.find((item) => item.id === row.sourceFileId)?.file ?? uploadedFile;
+        if (attachBatchProof && sourceFile) {
           try {
             await attachSupportingDoc(
               savedTx.id,
               {
-                label: uploadedFile.name,
+                label: sourceFile.name,
                 sourceType: slipKind === 'phonepe' ? 'phonepe' : slipKind === 'gpay' ? 'gpay' : slipKind,
                 documentType: slipKind === 'receipt' ? 'bill_receipt' : 'upi_screenshot',
                 attachedAt: todayIso,
                 referenceId: row.upiRef.trim() || undefined,
+                items: row.items && row.items.length > 0 ? row.items : undefined,
               },
-              uploadedFile
+              sourceFile
             );
           } catch {
             failedAttachmentCount += 1;
@@ -590,16 +799,29 @@ export function ScannerPage() {
               </select>
             </div>
 
-            <label className="flex flex-col items-center justify-center rounded-[12px] border border-dashed border-[var(--border-strong)] bg-[var(--bg-raised)]/40 px-4 py-8 text-center cursor-pointer hover:bg-[var(--bg-raised)]/70 transition-colors">
+            <label
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragOver(true);
+              }}
+              onDragLeave={() => setIsDragOver(false)}
+              onDrop={(e) => void handleDropFiles(e)}
+              className="flex flex-col items-center justify-center rounded-[12px] border border-dashed px-4 py-8 text-center cursor-pointer transition-colors"
+              style={{
+                borderColor: isDragOver ? 'var(--accent)' : 'var(--border-strong)',
+                backgroundColor: isDragOver ? 'var(--accent-soft)' : 'color-mix(in srgb, var(--bg-raised) 40%, transparent)',
+              }}
+            >
               <Upload className="w-5 h-5 text-[var(--text-muted)]" strokeWidth={1.5} />
               <span className="mt-2.5 text-[14px] font-medium text-[var(--text-primary)]">
-                Choose an image file
+                Choose screenshot(s) or receipt PDFs
               </span>
               <span className="mt-1 text-[12px] text-[var(--text-muted)]">
-                Previewed locally; a signed-in account uploads it to private storage when saved or attached
+                Select or drop 1 or more PhonePe, GPay, UPI slips, or bills; signed-in accounts upload proofs privately when saved
               </span>
               <input
                 type="file"
+                multiple
                 accept="image/jpeg,image/png,image/webp,application/pdf"
                 onChange={handleFileChange}
                 disabled={isSaving}
@@ -624,9 +846,11 @@ export function ScannerPage() {
                   });
                   setSubmissionId(crypto.randomUUID());
                   setOcrConfidence(null);
+                  setOcrEngine(null);
                   setOcrWarnings([]);
                   setRawOcrText('');
                   setExtractedItems([]);
+                  setBatchRows([]);
                   setScanState('awaiting_confirmation');
                 }}
                 className="text-[var(--accent)] hover:underline cursor-pointer"
@@ -644,38 +868,97 @@ export function ScannerPage() {
             </div>
           </div>
 
-          {uploadedPreviewUrl && (
-            <div className="rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-card)]">
-              <div className="flex items-center justify-between mb-3">
-                <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)]">
-                  {uploadedFile?.type === 'application/pdf' ? (
-                    <FileText className="w-4 h-4 text-[var(--text-muted)]" strokeWidth={1.5} />
+          {uploadedSlips.length > 0 && (
+            <div className="rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 shadow-[var(--shadow-card)] space-y-3">
+              <div className="flex items-center justify-between">
+                <div className="flex items-center gap-2 text-[13px] font-medium text-[var(--text-primary)] min-w-0">
+                  {activePreviewSlip && !activePreviewSlip.previewUrl ? (
+                    <FileText className="w-4 h-4 text-[var(--text-muted)] shrink-0" strokeWidth={1.5} />
                   ) : (
-                    <FileImage className="w-4 h-4 text-[var(--text-muted)]" strokeWidth={1.5} />
+                    <FileImage className="w-4 h-4 text-[var(--text-muted)] shrink-0" strokeWidth={1.5} />
                   )}
-                  <span className="truncate">{uploadedFileName}</span>
+                  <span className="truncate">{activePreviewSlip?.name ?? uploadedFileName}</span>
                 </div>
-                <span className="font-mono-tabular text-[11px] text-[var(--text-muted)]">
-                  {uploadedFile?.type === 'application/pdf' ? 'PDF document' : 'Local preview'}
+                <span className="font-mono-tabular text-[11px] text-[var(--text-muted)] shrink-0">
+                  {uploadedSlips.length > 1
+                    ? `${uploadedSlips.filter((s) => s.status === 'done').length}/${uploadedSlips.length} scanned`
+                    : activePreviewSlip && !activePreviewSlip.previewUrl
+                      ? 'PDF document'
+                      : 'Local preview'}
                 </span>
               </div>
-              {uploadedFile?.type === 'application/pdf' ? (
+
+              {uploadedSlips.length > 1 && (
+                <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                  {uploadedSlips.map((slip, slipIdx) => {
+                    const isSelected = slip.id === activePreviewSlip?.id;
+                    return (
+                      <button
+                        key={slip.id}
+                        type="button"
+                        onClick={() => setSelectedPreviewId(slip.id)}
+                        className="w-full flex items-center justify-between gap-2 rounded-[8px] border px-2.5 py-2 text-left text-[12px] transition-colors cursor-pointer"
+                        style={{
+                          borderColor: isSelected ? 'var(--accent)' : 'var(--border-hairline)',
+                          backgroundColor: isSelected ? 'var(--accent-soft)' : 'var(--bg-canvas)',
+                        }}
+                      >
+                        <span className="truncate text-[var(--text-primary)]">
+                          {slipIdx + 1}. {slip.name}
+                        </span>
+                        <span
+                          className="font-mono-tabular text-[11px] shrink-0"
+                          style={{
+                            color:
+                              slip.status === 'failed'
+                                ? 'var(--negative)'
+                                : slip.status === 'done'
+                                  ? 'var(--positive)'
+                                  : slip.status === 'processing'
+                                    ? 'var(--accent)'
+                                    : 'var(--text-muted)',
+                          }}
+                        >
+                          {slip.status === 'queued'
+                            ? 'Queued'
+                            : slip.status === 'processing'
+                              ? 'Scanning…'
+                              : slip.status === 'failed'
+                                ? 'Failed'
+                                : `${slip.txCount ?? 0} entry`}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {activePreviewSlip && !activePreviewSlip.previewUrl ? (
                 <div className="rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-4 py-8 text-center text-[13px] text-[var(--text-secondary)]">
                   PDF attached for proof upload. Verify details on the right before saving.
                 </div>
-              ) : (
+              ) : uploadedPreviewUrl ? (
                 <img
                   src={uploadedPreviewUrl}
                   alt="Uploaded receipt preview"
                   className="w-full max-h-[360px] object-contain rounded-[10px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)]"
                 />
-              )}
+              ) : null}
             </div>
           )}
         </section>
 
         {/* Right: Pipeline & Verification Form */}
         <section className="lg:col-span-7 rounded-[14px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] p-5 sm:p-6 shadow-[var(--shadow-card)]">
+          <input
+            ref={addMoreInputRef}
+            type="file"
+            multiple
+            accept="image/jpeg,image/png,image/webp,application/pdf"
+            onChange={handleAddMoreChange}
+            disabled={isSaving}
+            className="sr-only"
+          />
           {scanState === 'idle' && (
             <div className="py-12 text-center">
               <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-[10px] bg-[var(--bg-raised)] text-[var(--text-muted)]">
@@ -842,13 +1125,14 @@ export function ScannerPage() {
             </div>
           )}
 
-          {scanState === 'awaiting_confirmation' && batchRows.length > 1 && (
+          {scanState === 'awaiting_confirmation' && batchRows.length > 0 && (
             <div className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--border-hairline)]">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-[16px] font-medium text-[var(--text-primary)]">
-                      Verify {batchRows.length} extracted transactions
+                      Verify {batchRows.length} extracted transaction{batchRows.length === 1 ? '' : 's'}
+                      {uploadedSlips.length > 1 ? ` across ${uploadedSlips.length} slips` : ''}
                     </h2>
                     {ocrConfidence !== null ? (
                       <span
@@ -876,9 +1160,20 @@ export function ScannerPage() {
                     Every detected payment row is shown below. Uncheck, edit, or confirm before saving.
                   </p>
                 </div>
-                <Button variant="ghost" size="sm" onClick={resetScanner} disabled={isSaving}>
-                  Reset
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => addMoreInputRef.current?.click()}
+                    disabled={isSaving}
+                  >
+                    + Add slips
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={resetScanner} disabled={isSaving}>
+                    Reset
+                  </Button>
+                </div>
               </div>
 
               {ocrWarnings.length > 0 && (
@@ -961,7 +1256,7 @@ export function ScannerPage() {
                       style={{ opacity: row.included ? 1 : 0.6 }}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
-                        <label className="flex items-center gap-2 text-[12px] font-medium text-[var(--text-primary)] cursor-pointer">
+                        <label className="flex flex-wrap items-center gap-2 text-[12px] font-medium text-[var(--text-primary)] cursor-pointer">
                           <input
                             type="checkbox"
                             checked={row.included}
@@ -969,8 +1264,29 @@ export function ScannerPage() {
                             className="h-4 w-4 rounded border-[var(--border-strong)] accent-[var(--accent)]"
                           />
                           <span>Transaction #{index + 1}</span>
+                          {uploadedSlips.length > 1 && (
+                            <span className="rounded-[5px] border border-[var(--border-hairline)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-tabular text-[11px] font-normal text-[var(--text-muted)]">
+                              {row.sourceFileName}
+                            </span>
+                          )}
+                          {row.items && row.items.length > 0 && (
+                            <span className="rounded-[5px] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono-tabular text-[11px] font-normal text-[var(--accent)]">
+                              {row.items.length} item{row.items.length === 1 ? '' : 's'}
+                            </span>
+                          )}
                         </label>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {row.crossFileOverlapReason && (
+                            <span
+                              className="rounded-[5px] px-2 py-0.5 text-[11px] font-medium"
+                              style={{
+                                backgroundColor: 'var(--warning-soft)',
+                                color: 'var(--warning)',
+                              }}
+                            >
+                              Overlap across slips
+                            </span>
+                          )}
                           {rowDuplicate && (
                             <span
                               className="rounded-[5px] px-2 py-0.5 text-[11px] font-medium"
@@ -1090,6 +1406,12 @@ export function ScannerPage() {
                         </div>
                       </div>
 
+                      {row.crossFileOverlapReason && (
+                        <div className="rounded-[8px] border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 text-[12px] text-[var(--text-secondary)]">
+                          {row.crossFileOverlapReason} Unchecked automatically to prevent double-counting — check the transaction above to include it anyway.
+                        </div>
+                      )}
+
                       {rowDuplicate && (
                         <div className="rounded-[8px] border border-[var(--warning)]/40 bg-[var(--warning-soft)] px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[12px]">
                           <span className="text-[var(--text-secondary)]">
@@ -1119,7 +1441,7 @@ export function ScannerPage() {
                   onChange={(e) => setAttachBatchProof(e.target.checked)}
                   className="h-4 w-4 rounded border-[var(--border-strong)] accent-[var(--accent)]"
                 />
-                <span>Attach uploaded screenshot as proof to each saved transaction</span>
+                <span>Attach each uploaded screenshot as proof to its saved transaction(s)</span>
               </label>
 
               <div className="flex justify-end gap-2 pt-3 border-t border-[var(--border-hairline)]">
@@ -1140,9 +1462,9 @@ export function ScannerPage() {
             </div>
           )}
 
-          {scanState === 'awaiting_confirmation' && batchRows.length <= 1 && (
+          {scanState === 'awaiting_confirmation' && batchRows.length === 0 && (
             <form onSubmit={handleSubmit(onConfirmSubmit)} className="space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-[var(--border-hairline)]">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--border-hairline)]">
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-[16px] font-medium text-[var(--text-primary)]">
@@ -1174,9 +1496,20 @@ export function ScannerPage() {
                     Review extracted fields before saving. Duplicate detection runs automatically on submit.
                   </p>
                 </div>
-                <Button variant="ghost" size="sm" onClick={resetScanner} disabled={isSaving}>
-                  Reset
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => addMoreInputRef.current?.click()}
+                    disabled={isSaving}
+                  >
+                    + Add slips
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={resetScanner} disabled={isSaving}>
+                    Reset
+                  </Button>
+                </div>
               </div>
 
               {ocrWarnings.length > 0 && (
