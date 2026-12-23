@@ -353,6 +353,17 @@ def test_onnx_threads_pin_to_single_thread_on_render_and_report_staged_progress(
     assert [pct for pct, _ in seen] == sorted(pct for pct, _ in seen)
 
 
+def test_build_ocr_params_honors_custom_model_root_dir(tmp_path, monkeypatch):
+    from app.ocr_engine import _build_ocr_params
+
+    custom_dir = tmp_path / "models_cache"
+    monkeypatch.setenv("RAPIDOCR_MODEL_DIR", str(custom_dir))
+    params = _build_ocr_params()
+    assert params["Global.model_root_dir"] == str(custom_dir)
+    assert custom_dir.is_dir()
+
+
+
 
 
 

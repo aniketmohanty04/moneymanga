@@ -43,7 +43,7 @@ def _resolve_onnx_threads() -> int:
 
 
 def _build_ocr_params() -> dict[str, Any]:
-    return {
+    params: dict[str, Any] = {
         "Global.use_cls": True,
         "Det.ocr_version": OCRVersion.PPOCRV4,
         "Det.model_type": ModelType.MOBILE,
@@ -54,6 +54,11 @@ def _build_ocr_params() -> dict[str, Any]:
         "EngineConfig.onnxruntime.intra_op_num_threads": _resolve_onnx_threads(),
         "EngineConfig.onnxruntime.inter_op_num_threads": 1,
     }
+    model_dir = os.getenv("RAPIDOCR_MODEL_DIR", "").strip()
+    if model_dir:
+        Path(model_dir).mkdir(parents=True, exist_ok=True)
+        params["Global.model_root_dir"] = model_dir
+    return params
 
 
 def get_ocr_engine() -> RapidOCR:
