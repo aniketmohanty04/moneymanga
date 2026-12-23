@@ -8,8 +8,7 @@ from typing import Any, Callable, Optional
 import cv2
 import numpy as np
 import pymupdf
-from rapidocr import ModelType, OCRVersion, RapidOCR
-from rapidocr.ch_ppocr_cls import TextClsOutput
+from rapidocr import RapidOCR
 from rapidocr.ch_ppocr_rec import TextRecOutput
 from rapidocr.main import RapidOCRError
 
@@ -43,14 +42,9 @@ def _resolve_onnx_threads() -> int:
 
 
 def _build_ocr_params() -> dict[str, Any]:
+    # Preserve RapidOCR's default PP-OCRv6 Det/Rec + mobile Cls models while pinning
+    # ONNX threads (safe on 0.1 vCPU containers) and writable model cache dir.
     params: dict[str, Any] = {
-        "Global.use_cls": True,
-        "Det.ocr_version": OCRVersion.PPOCRV4,
-        "Det.model_type": ModelType.MOBILE,
-        "Det.limit_type": "min",
-        "Det.limit_side_len": 736,
-        "Rec.ocr_version": OCRVersion.PPOCRV6,
-        "Rec.model_type": ModelType.SMALL,
         "EngineConfig.onnxruntime.intra_op_num_threads": _resolve_onnx_threads(),
         "EngineConfig.onnxruntime.inter_op_num_threads": 1,
     }
@@ -79,8 +73,8 @@ def preprocess_bgr_image(bgr: np.ndarray) -> np.ndarray:
     if height <= 0 or width <= 0:
         return bgr
 
-    max_dim = 1280
-    min_long_edge = 800
+    max_dim = 1600
+    min_long_edge = 850
     long_edge = max(width, height)
     scale = 1.0
     if long_edge < min_long_edge:
@@ -232,7 +226,7 @@ def _run_rapidocr_on_bgr(
     engine = get_ocr_engine()
 
     with _inference_lock:
-        engine.update_params(use_det=True, use_cls=False, use_rec=True)
+        engine.update_params(use_det=True, use_cls=True, use_rec=True)
         ori_img = engine.load_img(prepared)
         p_img, op_record = engine.preprocess_img(ori_img)
 
@@ -241,26 +235,21 @@ def _run_rapidocr_on_bgr(
         try:
             crops, det_res = engine.detect_and_crop(p_img, op_record)
         except RapidOCRError:
-            crops, det_res = [], None
+            return "", 0.0
 
-        rec_start = det_pct + max(6, (pct_end - pct_base) // 6)
-        if crops and det_res is not None:
-            _emit_progress(progress_cb, rec_start, f"Recognizing {len(crops)} text regions…")
-            rec_res = _recognize_in_chunks(engine, crops, progress_cb, rec_start, pct_end)
-            result = engine.build_final_output(
-                ori_img, det_res, TextClsOutput(), rec_res, crops, op_record
-            )
-            text, conf = _assemble_lines(
-                getattr(result, "boxes", None),
-                getattr(result, "txts", None),
-                getattr(result, "scores", None),
-            )
-            if text:
-                return text, conf
+        cls_pct = det_pct + max(4, (pct_end - pct_base) // 10)
+        _emit_progress(progress_cb, cls_pct, "Checking text orientation…")
+        try:
+            cls_crops, cls_res = engine.cls_and_rotate(crops)
+        except RapidOCRError:
+            return "", 0.0
 
-        # Fallback with angle classification only if fast pass produced no text (e.g. upside-down receipt)
-        _emit_progress(progress_cb, rec_start, "Retrying orientation check…")
-        result = engine(prepared, use_cls=True)
+        rec_start = cls_pct + max(4, (pct_end - pct_base) // 10)
+        _emit_progress(progress_cb, rec_start, f"Recognizing {len(cls_crops)} text regions…")
+        rec_res = _recognize_in_chunks(engine, cls_crops, progress_cb, rec_start, pct_end)
+        result = engine.build_final_output(
+            ori_img, det_res, cls_res, rec_res, crops, op_record
+        )
         return _assemble_lines(
             getattr(result, "boxes", None),
             getattr(result, "txts", None),

@@ -254,53 +254,6 @@ async function readApiError(res: Response, fallback: string): Promise<string> {
   return fallback;
 }
 
-async function optimizeOcrUploadFile(file: File): Promise<File> {
-  if (
-    file.type === 'application/pdf' ||
-    file.name.toLowerCase().endsWith('.pdf') ||
-    typeof document === 'undefined' ||
-    typeof createImageBitmap !== 'function'
-  ) {
-    return file;
-  }
-
-  let bitmap: ImageBitmap | null = null;
-  try {
-    bitmap = await createImageBitmap(file);
-    const maxEdge = 1280;
-    const longest = Math.max(bitmap.width, bitmap.height);
-    if (longest <= maxEdge || bitmap.width <= 0 || bitmap.height <= 0) {
-      return file;
-    }
-
-    const scale = maxEdge / longest;
-    const targetW = Math.max(1, Math.round(bitmap.width * scale));
-    const targetH = Math.max(1, Math.round(bitmap.height * scale));
-    const canvas = document.createElement('canvas');
-    canvas.width = targetW;
-    canvas.height = targetH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return file;
-
-    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
-    const outputType = file.type === 'image/png' && file.size < 900_000 ? 'image/png' : 'image/jpeg';
-    const blob = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, outputType, outputType === 'image/jpeg' ? 0.9 : undefined)
-    );
-    if (!blob || blob.size <= 0 || blob.size >= file.size) {
-      return file;
-    }
-
-    const ext = outputType === 'image/png' ? 'png' : 'jpg';
-    const stem = file.name.replace(/\.[^.]+$/, '') || 'slip';
-    return new File([blob], `${stem}.${ext}`, { type: outputType });
-  } catch {
-    return file;
-  } finally {
-    bitmap?.close();
-  }
-}
-
 export async function runReceiptOcr({
   file,
   slipHint = 'upi',
@@ -327,17 +280,11 @@ export async function runReceiptOcr({
     );
   }
 
-  onProgress?.({ progressPct: 10, stage: 'Preparing image for Python OCR…' });
-  const uploadFile = await optimizeOcrUploadFile(file);
-  if (signal?.aborted) {
-    throw new DOMException('OCR scan cancelled', 'AbortError');
-  }
-
-  onProgress?.({ progressPct: 14, stage: 'Uploading slip to Python OCR service…' });
+  onProgress?.({ progressPct: 12, stage: 'Uploading slip to Python OCR service…' });
 
   const buildFormData = () => {
     const fd = new FormData();
-    fd.append('file', uploadFile);
+    fd.append('file', file);
     fd.append('sourceHint', slipHint);
     fd.append('todayIso', todayIso);
     return fd;

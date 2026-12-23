@@ -523,7 +523,7 @@ test('warmOcrService pings /health on remote backend only and ignores failures',
   assert.deepEqual(pinged, ['https://moneymanga-ocr.onrender.com/health']);
 });
 
-test('emits image preparation stage and forwards dynamic backend progress stages cleanly', async () => {
+test('emits upload stage and forwards dynamic backend progress stages cleanly', async () => {
   const stages = [];
   let pollStep = 0;
   const mockFetch = async (url) => {
@@ -580,7 +580,7 @@ test('emits image preparation stage and forwards dynamic backend progress stages
     onProgress: (update) => stages.push(update),
   });
 
-  assert.ok(stages.some((u) => u.progressPct === 10 && u.stage.includes('Preparing image')));
+  assert.ok(stages.some((u) => u.progressPct === 12 && u.stage.includes('Uploading slip')));
   assert.ok(stages.some((u) => u.progressPct === 62 && u.stage.includes('Recognizing text')));
   assert.equal(stages[stages.length - 1].progressPct, 100);
 });
